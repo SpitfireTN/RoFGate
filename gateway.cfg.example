@@ -17,9 +17,9 @@ SSH_ENABLED = FALSE
 
 # The gateway AUTO-DETECTS the caller via telnet TERMINAL-TYPE negotiation and serves two
 # different front-ends:
-#   * ANSI caller  -> this DISPLAY_MODE (80-column CP437 colour lightbar, arrow-key select)
-#   * PETSCII caller (Commodore C64/C128, silent/no TTYPE) -> a 40-column CBM-colour screen
-# DISPLAY_MODE here applies only to the ANSI path: LIGHTBAR (self-contained colour frame),
+#   * ANSI caller  -> this DISPLAY_MODE (80-column CP437 color lightbar, arrow-key select)
+#   * PETSCII caller (Commodore C64/C128, silent/no TTYPE) -> a 40-column CBM-color screen
+# DISPLAY_MODE here applies only to the ANSI path: LIGHTBAR (self-contained color frame),
 # BOTH (gateway.ans + lightbar), or ANSI_HOTKEY (gateway.ans + hotkey prompt).
 DISPLAY_MODE = BOTH
 
@@ -44,7 +44,7 @@ PUBLIC_HOST = call.rofbbs.com
 # This is the port-23 spam/bot blocker working alongside the rate limiter below.
 TERMINAL_GATE = TRUE
 
-# --- ANSI lightbar colours: Reign of Fire flame palette (red/orange/yellow/white) ---
+# --- ANSI lightbar colors: Reign of Fire flame palette (red/orange/yellow/white) ---
 # DOS palette: 4=Red 12=LightRed(orange) 14=Yellow 15=White 0=Black
 COLOR_HEADER = 15
 COLOR_BORDER = 4
@@ -53,7 +53,7 @@ COLOR_ITEM_BG = 0
 COLOR_HILITE_FG = 15
 COLOR_HILITE_BG = 4
 
-# --- Session behaviour ---
+# --- Session behavior ---
 IDLE_TIMEOUT = 180
 CONNECT_TIMEOUT = 15
 RETURN_AFTER_DISCONNECT = TRUE
@@ -95,7 +95,7 @@ MENU_START_X = 3
 MENU_WIDTH = 76
 
 # --- Human CAPTCHA shown BEFORE the menu (anti-bot) ---
-# Caller must type a short random code to reach the menu. Renders centred within
+# Caller must type a short random code to reach the menu. Renders centered within
 # 40 columns (works on ANSI and Commodore/PETSCII). Allowlisted IPs are exempt; a
 # failed/timed-out challenge drops the caller and logs a line fail2ban can ban on.
 BOTCHECK = FALSE
