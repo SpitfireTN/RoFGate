@@ -182,6 +182,47 @@ def ascii_to_petscii(text: str) -> bytes:
     return bytes(out)
 
 
+# Mystic pipe colour code (00-15) -> Commodore (CBM) colour control byte, so PETSCII/C64
+# callers get the Reign of Fire flame palette instead of the terminal's default text colour.
+# Flame palette: |04/|12 -> red, |06 -> orange, |14 -> yellow, |07/|15 -> white.
+_PIPE_TO_CBM = {
+    0: b"\x90", 1: b"\x1f", 2: b"\x1e", 3: b"\x9f", 4: b"\x1c", 5: b"\x9c",
+    6: b"\x81", 7: b"\x05", 8: b"\x97", 9: b"\x9a", 10: b"\x99", 11: b"\x9f",
+    12: b"\x1c", 13: b"\x9c", 14: b"\x9e", 15: b"\x05",
+}
+
+
+def mystic_pipe_to_petscii(text: str) -> bytes:
+    """Like strip_to_plain()+ascii_to_petscii() but KEEPS colour: Mystic pipe codes |00-|15
+    become CBM colour control bytes instead of being discarded, so PETSCII/C64 callers see the
+    flame palette, not the C64 default. Cursor/ANSI codes stripped; CP437 box-art -> ASCII."""
+    text = text.replace("|CL", "\r").replace("|CR", "\r")
+    text = re.sub(r"\|\[[XY][0-9]{2}", "", text)            # Mystic cursor-position codes
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)   # ANSI/VT CSI sequences
+    text = text.replace("\x1b", "")                         # stray ESC
+    out = bytearray()
+    buf = []
+
+    def flush():
+        if buf:
+            plain = "".join(_PLAIN_CHAR_MAP.get(c, c) for c in buf)
+            out.extend(ascii_to_petscii(plain))
+            buf.clear()
+
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "|" and i + 2 < n and text[i + 1].isdigit() and text[i + 2].isdigit():
+            flush()
+            code = int(text[i + 1:i + 3])
+            if code <= 15:
+                out.extend(_PIPE_TO_CBM.get(code, b""))
+            i += 3                                           # 16-23 (blink/bg): no CBM, drop
+        else:
+            buf.append(text[i]); i += 1
+    flush()
+    return bytes(out)
+
+
 # Terminal-type names that identify an ANSI/PC-style caller (vs a Commodore/PETSCII one).
 _ANSI_TTYPE_HINTS = ("ANSI", "VT52", "VT100", "VT102", "VT220", "XTERM", "SYNCTERM",
                      "NETRUNNER", "MTEL", "QANSI", "PCANSI", "SCREEN", "LINUX", "PUTTY",
@@ -832,7 +873,7 @@ class TelnetSession:
         ANSI callers get full Mystic-pipe->CP437 ANSI colour. PETSCII (Commodore) callers get
         the colour/positioning stripped and the letters translated to PETSCII (case-correct)."""
         if self.term == "PETSCII":
-            await self.send_raw(ascii_to_petscii(strip_to_plain(text)))
+            await self.send_raw(mystic_pipe_to_petscii(text))
             return
         parsed = mystic_pipe_to_ansi(text)
         await self.send_raw(parsed.encode("cp437", errors="replace"))
@@ -1218,8 +1259,8 @@ class TelnetSession:
             await self.send_raw(b"\x1b[0m\x1b[2J\x1b[1;1H" + ansi_bytes)
             if self.cfg.hotkey_prompt:
                 prompt = (
-                    f"{ESC}[22;1H{ESC}[0;1;36;40mSelect BBS Hotkey [{ESC}[1;37m1-{len(self.cfg.bbs_list)}{ESC}[1;36m], "
-                    f"[{ESC}[1;37mL{ESC}[1;36m]ightbar Menu, or [{ESC}[1;37mQ{ESC}[1;36m]uit: {ESC}[0m"
+                    f"{ESC}[22;1H{ESC}[0;1;33;40mSelect BBS Hotkey [{ESC}[1;37m1-{len(self.cfg.bbs_list)}{ESC}[1;33m], "
+                    f"[{ESC}[1;37mL{ESC}[1;33m]ightbar Menu, or [{ESC}[1;37mQ{ESC}[1;33m]uit: {ESC}[0m"
                 )
                 await self.send_ansi(prompt)
         elif mode == "BOTH" and ansi_bytes:
@@ -1718,7 +1759,7 @@ class TelnetSession:
             await self.read_key(timeout=30)
             return
 
-        await self.send_ansi(f"|10Connected to {entry.name}.|07\r\n\r\n")
+        await self.send_ansi(f"|14Connected to {entry.name}.|07\r\n\r\n")
 
         transform_out = transform_in = None
         restore_screenmode = False
@@ -1860,10 +1901,10 @@ class TelnetSession:
         lines = [
             top,
             bpad + "|04.------------------------------.",
-            bpad + "|04: |14Reign |06of |12Fire |15BBS's  |10CAPTCHA|04 :",
+            bpad + "|04: |14Reign |06of |12Fire |15BBS's  |14CAPTCHA|04 :",
             bpad + "|04:------------------------------'",
             bpad + "|04`----------------------> |15" + code,
-            bpad + "|07 Enter those characters: |10",   # trailing |10 -> typed chars echo bright green
+            bpad + "|07 Enter those characters: |15",   # trailing |15 -> typed chars echo white
         ]
         await self.send_ansi("\r\n".join(lines))
 
@@ -2031,7 +2072,7 @@ class TelnetSession:
 
                 if upper_key in ("Q", "ESC"):
                     await self.send_ansi(
-                        f"|CL|11Thank you for visiting {self.cfg.gateway_title}! Disconnecting...|07\r\n"
+                        f"|CL|14Thank you for visiting {self.cfg.gateway_title}! Disconnecting...|07\r\n"
                     )
                     break
 
