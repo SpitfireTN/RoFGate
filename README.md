@@ -13,10 +13,17 @@ transcoder, and a port-23 anti-scanner layer.
 - **Terminal auto-detect** (telnet `TTYPE`): ANSI terminals get an **80-column
   CP437 colour lightbar** with arrow-key navigation; silent/Commodore terminals
   get a **40-column PETSCII (CBM-colour) menu**.
-- **Live PETSCII→ANSI transcode** for PETSCII-only boards: the gateway answers the
-  board's terminal-detect as a Commodore terminal and converts its PETSCII
-  colour/graphics stream to ANSI/CP437 for ANSI callers. Native Commodore terminals
-  (e.g. RGTerm) get the raw PETSCII passthrough.
+- **Native PETSCII for ANSI callers via the SyncTERM ScreenMode APC:** for a
+  PETSCII-only board, an ANSI caller whose terminal supports SyncTERM's screen-mode
+  negotiation (SyncTERM 2.0+) is switched into **native PETSCII C64 mode on the fly**
+  (`ESC _ SyncTERM:ScreenMode;30 ESC \`) and gets the board's raw bytes — a
+  **pixel-perfect** C64 screen with no manual terminal change. On the board exit the
+  gateway restores ANSI (`ScreenMode;0`).
+- **Live PETSCII→ANSI transcode fallback** for terminals that don't answer the APC:
+  the gateway answers the board's terminal-detect as a Commodore terminal and converts
+  its PETSCII colour/graphics stream to ANSI/CP437. The glyph mapping uses SyncTERM's
+  authoritative PETSCII→Unicode tables reduced to the nearest CP437. Native Commodore
+  terminals (e.g. RGTerm in C64 mode) get the raw PETSCII passthrough.
 - **CHOICE boards** (e.g. C-Net 128) that drive their own ANSI/PETSCII selection are
   passed through untouched, with the caller's Backspace/Delete mapped to PETSCII
   INST/DEL (`$14`) so the Commodore path is selectable.
