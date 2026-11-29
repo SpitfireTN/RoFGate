@@ -17,16 +17,18 @@ transcoder, and a port-23 anti-scanner layer.
   PETSCII-only board, an ANSI caller whose terminal supports SyncTERM's screen-mode
   negotiation (SyncTERM 2.0+) is switched into **native PETSCII C64 mode on the fly**
   (`ESC _ SyncTERM:ScreenMode;30 ESC \`) and gets the board's raw bytes — a
-  **pixel-perfect** C64 screen with no manual terminal change. On the board exit the
-  gateway restores ANSI (`ScreenMode;0`).
+  **pixel-perfect** C64 screen with no manual terminal change. (SyncTERM's PETSCII mode
+  can't be switched back to ANSI mid-session, so on leaving such a board the gateway logs
+  the caller off with a short notice; a reconnect starts fresh in ANSI.)
 - **Live PETSCII→ANSI transcode fallback** for terminals that don't answer the APC:
   the gateway answers the board's terminal-detect as a Commodore terminal and converts
   its PETSCII colour/graphics stream to ANSI/CP437. The glyph mapping uses SyncTERM's
   authoritative PETSCII→Unicode tables reduced to the nearest CP437. Native Commodore
   terminals (e.g. RGTerm in C64 mode) get the raw PETSCII passthrough.
-- **CHOICE boards** (e.g. C-Net 128) that drive their own ANSI/PETSCII selection are
-  passed through untouched, with the caller's Backspace/Delete mapped to PETSCII
-  INST/DEL (`$14`) so the Commodore path is selectable.
+- **CHOICE boards** (e.g. C-Net 128) show their own `[INST/DEL]=Commodore / [ESC]=ANSI`
+  prompt; the gateway forwards the board's full opening screen and the caller picks.
+  **DEL** → native PETSCII via the ScreenMode APC (the same pixel-perfect path as the C64
+  board, transcode fallback otherwise); **ESC** → native ANSI passthrough.
 - **Three display modes** for the ANSI menu: `LIGHTBAR` (self-contained colour
   frame), `BOTH` (your own `gateway.ans` art + a live navigable overlay), or
   `ANSI_HOTKEY` (your art + a hotkey prompt).

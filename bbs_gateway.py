@@ -1476,11 +1476,13 @@ class TelnetSession:
         except Exception:
             pass
 
-    async def _petscii_detect_handshake(self, rreader, rwriter) -> None:
+    async def _petscii_detect_handshake(self, rreader, rwriter, forward: bool = False) -> None:
         """Answer the C64 board's 'PRESS BACKSPACE/DELETE' terminal-detect prompt as a
         Commodore terminal by sending PETSCII DEL ($14), so the board switches to PETSCII
-        colour/graphics output. The board's ASCII intro is consumed (not shown to the caller);
-        the board re-draws its banner in PETSCII after the switch."""
+        colour/graphics output. With `forward=True` the board's ASCII intro (connect banner +
+        header + local time) is shown to the caller as it arrives, so they get a clear
+        'connecting' display instead of a blank pause; the board re-draws its banner in PETSCII
+        after the $14. (forward=False keeps the old silent-consume behaviour.)"""
         seen = bytearray()
         prompt_seen = False
         try:
@@ -1492,6 +1494,12 @@ class TelnetSession:
                 chunk = await asyncio.wait_for(rreader.read(1024), timeout=(2.0 if prompt_seen else 12.0))
                 if not chunk:
                     break
+                if forward:                       # show the connect banner/header to the caller
+                    try:
+                        self.writer.write(chunk)
+                        await self.writer.drain()
+                    except Exception:
+                        pass
                 seen += self._strip_telnet_iac(chunk)
                 if b"DELETE" in seen.upper() or b"BACKSPACE" in seen.upper():
                     prompt_seen = True
@@ -1602,6 +1610,61 @@ class TelnetSession:
         logging.info("ScreenMode APC type=%s -> no reply (terminal lacks the APC)", mode_type)
         return False
 
+    async def _c128_choice_handshake(self, rreader, rwriter):
+        """Board 3 (C-Net 128, CHOICE): the board shows 'SELECT YOUR GRAPHICS --
+        [INST/DEL]=Commodore, [ESC]=ANSI'. Forward that prompt to the caller, let THEM pick:
+          * DEL ($14, or Backspace/Delete) -> select Commodore on the board; if the caller's
+            terminal speaks the SyncTERM ScreenMode APC, switch it into native C128 PETSCII
+            (type 31, 40-col) and pass the board's bytes RAW -- pixel-perfect, same as the C64
+            board. If the terminal doesn't answer the APC, fall back to the live PETSCII->ANSI
+            transcode so an ANSI terminal still sees it.
+          * ESC ($1B, the default) -> select ANSI on the board; native ANSI passthrough.
+        Returns (transform_out, transform_in, apc_switched)."""
+        # 1. forward the board's FULL opening screen to the caller -- its banner, LOADING,
+        #    and its own 'SELECT YOUR GRAPHICS -- [INST/DEL]=C64/128  [ESC]=ANSI' prompt -- then
+        #    let it idle so the caller can read it. Wait up to 12s between chunks BEFORE the
+        #    prompt (the board has LOADING pauses); only a short idle AFTER the prompt appears.
+        #    The board's own prompt is clear, so we do NOT inject one of our own.
+        seen = bytearray()
+        prompt_seen = False
+        try:
+            while True:
+                chunk = await asyncio.wait_for(rreader.read(1024), timeout=(1.5 if prompt_seen else 12.0))
+                if not chunk:
+                    break
+                self.writer.write(chunk)
+                await self.writer.drain()
+                seen += self._strip_telnet_iac(chunk)
+                up = seen.upper()
+                if b"SELECT YOUR" in up or b"[ESC]" in up or b"INST/DEL" in up:
+                    prompt_seen = True
+        except asyncio.TimeoutError:
+            pass
+        # 2. read the caller's choice (Commodore = DEL/$14/Backspace; anything else = ANSI)
+        key = b""
+        try:
+            key = await asyncio.wait_for(self.reader.read(16),
+                                         timeout=max(15, self.cfg.idle_timeout or 180))
+        except asyncio.TimeoutError:
+            pass
+        commodore = any(b in (0x14, 0x08, 0x7f) for b in key) and 0x1b not in key
+        # 3. forward the selection to the board ($14 for Commodore, else the key incl. ESC)
+        board_key = b"\x14" if commodore else (key if key else b"\x1b")
+        try:
+            rwriter.write(board_key)
+            await rwriter.drain()
+        except Exception:
+            pass
+        # 4. pick the rendering path
+        if commodore and self.term == "ANSI":
+            if await self._request_screenmode(31):      # 31 = C128 40-column PETSCII
+                logging.info("C128 choice: Commodore + ScreenMode APC ack -> native PETSCII")
+                return None, None, True                  # raw native PETSCII, restore ANSI later
+            logging.info("C128 choice: Commodore, terminal lacks APC -> PETSCII transcode")
+            return PetsciiToAnsi().feed, ansi_input_to_petscii, False
+        # ESC/ANSI (or a native Commodore caller) -> raw passthrough
+        return None, None, False
+
     async def connect_to_bbs(self, entry: BBSEntry) -> None:
         """Route caller to either an SSH BBS or a Telnet BBS based on the entry's mode."""
         if entry.is_ssh:
@@ -1655,7 +1718,7 @@ class TelnetSession:
             await self.read_key(timeout=30)
             return
 
-        await self.send_ansi(f"|10Connected! Handing off session to {entry.name}...|07\r\n\r\n")
+        await self.send_ansi(f"|10Connected to {entry.name}.|07\r\n\r\n")
 
         transform_out = transform_in = None
         restore_screenmode = False
@@ -1670,10 +1733,16 @@ class TelnetSession:
             #    their terminal. If no ack (RGTerm/NetRunner/Mystic-style ANSI), fall back to the
             #    live PETSCII->ANSI/CP437 transcoder so the C64 screen still shows in 40 columns.
             petscii_native = (self.term == "PETSCII")
+            # Show the board's connect banner/header (+ local time) to an ANSI caller FIRST, in
+            # their current ANSI mode, so they get a clear "connecting" display -- then drive the
+            # Commodore detect ($14):
+            await self._petscii_detect_handshake(remote_reader, remote_writer,
+                                                  forward=(self.term == "ANSI"))
+            # Now switch an APC-capable ANSI terminal into native PETSCII so the board's post-$14
+            # PETSCII output renders correctly (this resets the screen, then the board redraws):
             if self.term == "ANSI" and await self._request_screenmode(30):
                 petscii_native = True          # terminal is now rendering native PETSCII C64
                 restore_screenmode = True       # ...put it back to ANSI when the board drops
-            await self._petscii_detect_handshake(remote_reader, remote_writer)
             if not petscii_native:
                 transform_out = PetsciiToAnsi().feed
                 transform_in = ansi_input_to_petscii
@@ -1686,22 +1755,36 @@ class TelnetSession:
                 await self._amiga_petscii_handshake(remote_reader, remote_writer, width="4")
             # transform_out / transform_in stay None -> raw native passthrough.
         elif entry.charset == "CHOICE":
-            # Board drives its own ANSI/PETSCII selection (C-Net 128: [INST/DEL]=Commodore,
-            # [ESC]=ANSI). Watch the caller's choice: an ANSI caller who picks ANSI (ESC) gets
-            # the board's native ANSI raw; one who picks Commodore ($14) gets the board's PETSCII
-            # transcoded to ANSI so it actually renders. Backspace/Delete -> $14 (selection+delete).
-            c128 = C128Session(self.term == "ANSI")
-            transform_out = c128.out
-            transform_in = c128.inp
+            # C-Net 128 board: it shows 'SELECT YOUR GRAPHICS -- [INST/DEL]=Commodore, [ESC]=ANSI'
+            # and the CALLER picks. For an ANSI caller we forward that prompt, read the choice, and:
+            #   DEL -> native PETSCII via the SyncTERM ScreenMode APC (pixel-perfect, same as the
+            #          C64 board), falling back to a PETSCII->ANSI transcode if the terminal can't
+            #          do the APC; ESC -> native ANSI passthrough.
+            # A native Commodore (PETSCII) caller gets raw passthrough and drives the menu itself.
+            if self.term == "ANSI":
+                transform_out, transform_in, apc_switched = await self._c128_choice_handshake(
+                    remote_reader, remote_writer)
+                restore_screenmode = apc_switched
         board_t0 = time.monotonic()
         await self._bridge_streams(remote_reader, remote_writer, strip_iac=False,
                                    transform_out=transform_out, transform_in=transform_in)
         board_dur = time.monotonic() - board_t0
 
         if restore_screenmode:
-            # We switched the caller into native PETSCII for this board; return it to ANSI
-            # (ECMA-48) so the gateway menu renders normally after the board disconnects.
-            await self._request_screenmode(0)
+            # We switched the caller into native PETSCII for this board. Try to switch it back
+            # to ANSI (ECMA-48) for the gateway menu. BUT SyncTERM's PETSCII mode can't parse
+            # the return APC ("PETSCII has no return command"), so the switch-back usually does
+            # NOT take -- the terminal stays in 40-col PETSCII. If the restore isn't acked, mark
+            # the caller PETSCII so the gateway re-renders its 40-col PETSCII menu (which the
+            # stuck terminal CAN display) instead of a garbled 80-col ANSI screen.
+            if not await self._request_screenmode(0):
+                # SyncTERM's PETSCII mode can't switch back to ANSI, so the terminal is stuck in
+                # 40-col PETSCII. Rather than strand the caller in PETSCII for every other board,
+                # log them off now -- a fresh reconnect starts clean in ANSI.
+                self._force_logoff = True
+                logging.info("Caller %s:%s left %s in native PETSCII (APC restore unacked) -> "
+                             "logging off so they reconnect fresh in ANSI",
+                             self.client_ip, self.client_port, entry.name)
 
         try:
             remote_writer.close()
@@ -2002,6 +2085,16 @@ class TelnetSession:
 
                 if target_entry is not None:
                     await self.connect_to_bbs(target_entry)
+                    if getattr(self, "_force_logoff", False):
+                        # Terminal is stuck in native PETSCII (SyncTERM can't switch it back to
+                        # ANSI). Log the caller off -- a fresh reconnect starts clean in ANSI --
+                        # rather than stranding them in 40-col PETSCII for every other board.
+                        try:
+                            await self.send_raw(ascii_to_petscii(
+                                "\r\rTHANKS FOR CALLING! RECONNECT FOR THE ANSI MENU.\r"))
+                        except Exception:
+                            pass
+                        break
                     if not self.cfg.return_after_disconnect:
                         break
                     # Pause so the caller can read the board's logoff screen before the menu
