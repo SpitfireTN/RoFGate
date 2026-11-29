@@ -149,7 +149,7 @@ def strip_to_plain(text: str) -> str:
     These are the bytes that render identically on both ANSI and Commodore terminals."""
     text = text.replace("|CL", "\r\n").replace("|CR", "\r\n")
     text = re.sub(r"\|\[[XY][0-9]{2}", "", text)          # Mystic cursor-position codes
-    text = re.sub(r"\|(?:[01][0-9]|2[0-3])", "", text)    # Mystic pipe colour codes |00-|23
+    text = re.sub(r"\|(?:[01][0-9]|2[0-3])", "", text)    # Mystic pipe color codes |00-|23
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text) # ANSI/VT CSI sequences
     text = text.replace("\x1b", "")                       # stray ESC
     text = "".join(_PLAIN_CHAR_MAP.get(c, c) for c in text)
@@ -182,8 +182,8 @@ def ascii_to_petscii(text: str) -> bytes:
     return bytes(out)
 
 
-# Mystic pipe colour code (00-15) -> Commodore (CBM) colour control byte, so PETSCII/C64
-# callers get the Reign of Fire flame palette instead of the terminal's default text colour.
+# Mystic pipe color code (00-15) -> Commodore (CBM) color control byte, so PETSCII/C64
+# callers get the Reign of Fire flame palette instead of the terminal's default text color.
 # Flame palette: |04/|12 -> red, |06 -> orange, |14 -> yellow, |07/|15 -> white.
 _PIPE_TO_CBM = {
     0: b"\x90", 1: b"\x1f", 2: b"\x1e", 3: b"\x9f", 4: b"\x1c", 5: b"\x9c",
@@ -193,8 +193,8 @@ _PIPE_TO_CBM = {
 
 
 def mystic_pipe_to_petscii(text: str) -> bytes:
-    """Like strip_to_plain()+ascii_to_petscii() but KEEPS colour: Mystic pipe codes |00-|15
-    become CBM colour control bytes instead of being discarded, so PETSCII/C64 callers see the
+    """Like strip_to_plain()+ascii_to_petscii() but KEEPS color: Mystic pipe codes |00-|15
+    become CBM color control bytes instead of being discarded, so PETSCII/C64 callers see the
     flame palette, not the C64 default. Cursor/ANSI codes stripped; CP437 box-art -> ASCII."""
     text = text.replace("|CL", "\r").replace("|CR", "\r")
     text = re.sub(r"\|\[[XY][0-9]{2}", "", text)            # Mystic cursor-position codes
@@ -253,7 +253,7 @@ try:
 except Exception:
     _PET_UC = _PET_LC = None
 
-# C64 colour control code -> Pepto RGB (for 24-bit ANSI SGR, exact C64 palette)
+# C64 color control code -> Pepto RGB (for 24-bit ANSI SGR, exact C64 palette)
 _PET_RGB = {
     0x90: (0, 0, 0),       0x05: (255, 255, 255), 0x1c: (104, 55, 43),   0x9f: (112, 164, 178),
     0x9c: (111, 61, 134),  0x1e: (88, 141, 67),   0x1f: (53, 40, 121),   0x9e: (184, 199, 111),
@@ -292,7 +292,7 @@ def _uni_to_cp437(ch: str) -> int:
 
 class PetsciiToAnsi:
     """Stateful live transcoder: a C64 board's PETSCII byte stream -> ANSI/CP437 bytes for an
-    ANSI (SyncTERM) caller. Handles C64 colour, reverse video, cursor/clear/home, and the
+    ANSI (SyncTERM) caller. Handles C64 color, reverse video, cursor/clear/home, and the
     uppercase-graphics / lowercase-text charset switch (which changes what each byte means)."""
     def __init__(self):
         self.mode = "uc"       # uc = uppercase/graphics (C64 power-on default); lc = lowercase/text
@@ -349,7 +349,7 @@ class C128Session:
     """Stateful helper for a board that lets the caller choose ANSI or PETSCII (C-Net 128:
     [INST/DEL]=Commodore, [ESC]=ANSI). For an ANSI caller we watch which they pick from their
     keypress ($14=Commodore, $1B=ANSI): if Commodore, transcode the board's PETSCII output to
-    ANSI/CP437 so an ANSI terminal can actually see it (colour + line breaks); if ANSI, pass the
+    ANSI/CP437 so an ANSI terminal can actually see it (color + line breaks); if ANSI, pass the
     board's native ANSI straight through. A Commodore caller always gets raw. Backspace/Delete
     is mapped to PETSCII INST/DEL ($14) either way so the selection (and delete) works."""
     def __init__(self, caller_is_ansi: bool):
@@ -859,7 +859,7 @@ class TelnetSession:
         self.selected_idx = 0
         self.scroll_offset = 0
         self.ping_status: Dict[int, str] = {}
-        # Caller terminal class: "ANSI" (80-col colour lightbar) or "PETSCII" (40-col CBM).
+        # Caller terminal class: "ANSI" (80-col color lightbar) or "PETSCII" (40-col CBM).
         # Final value is decided from telnet TTYPE negotiation in run(); this is the fallback.
         self.term = self.cfg.default_term.upper() if self.cfg.default_term.upper() in ("ANSI", "PETSCII") else "PETSCII"
 
@@ -870,8 +870,8 @@ class TelnetSession:
 
     async def send_ansi(self, text: str) -> None:
         """Send gateway text to the caller, encoded for the detected terminal class.
-        ANSI callers get full Mystic-pipe->CP437 ANSI colour. PETSCII (Commodore) callers get
-        the colour/positioning stripped and the letters translated to PETSCII (case-correct)."""
+        ANSI callers get full Mystic-pipe->CP437 ANSI color. PETSCII (Commodore) callers get
+        the color/positioning stripped and the letters translated to PETSCII (case-correct)."""
         if self.term == "PETSCII":
             await self.send_raw(mystic_pipe_to_petscii(text))
             return
@@ -1214,13 +1214,13 @@ class TelnetSession:
         )
 
     async def render_petscii_menu(self) -> None:
-        """Render a 40-column PETSCII menu with Commodore colour for C64/C128 callers.
-        Letters are translated to PETSCII (case-correct) and coloured with CBM control
+        """Render a 40-column PETSCII menu with Commodore color for C64/C128 callers.
+        Letters are translated to PETSCII (case-correct) and colored with CBM control
         codes; the screen opens in text charset ($0E) + clear ($93), lines end in CR."""
         # 39 (not 40): a line exactly 40 chars wide auto-wraps on a 40-column Commodore
         # screen, and the following CR then adds a blank line. Keeping lines <=39 avoids that.
         W = 39
-        # Reign of Fire flame palette (CBM colour control bytes)
+        # Reign of Fire flame palette (CBM color control bytes)
         RED = b"\x1c"; ORANGE = b"\x81"; YELLOW = b"\x9e"; WHITE = b"\x05"
         def ln(s: str) -> bytes:
             return ascii_to_petscii(s[:W]) + b"\r"
@@ -1242,8 +1242,8 @@ class TelnetSession:
         await self.send_raw(bytes(buf))
 
     async def render_full_screen(self, force_lightbar: bool = False) -> None:
-        """Render the menu for the detected terminal: a colour PETSCII 40-col screen for
-        Commodore callers, or the 80-col ANSI colour lightbar for ANSI callers."""
+        """Render the menu for the detected terminal: a color PETSCII 40-col screen for
+        Commodore callers, or the 80-col ANSI color lightbar for ANSI callers."""
         self.cfg = load_gateway_config(self.cfg_path)
 
         if self.term == "PETSCII":
@@ -1253,7 +1253,7 @@ class TelnetSession:
         ansi_bytes = read_ansi_file_cp437(self._resolve_ansi_path())
         mode = "LIGHTBAR" if force_lightbar else self.cfg.display_mode
         if mode == "PLAIN":
-            mode = "LIGHTBAR"   # ANSI callers always get the colourful lightbar
+            mode = "LIGHTBAR"   # ANSI callers always get the colorful lightbar
 
         if mode == "ANSI_HOTKEY" and ansi_bytes:
             await self.send_raw(b"\x1b[0m\x1b[2J\x1b[1;1H" + ansi_bytes)
@@ -1520,10 +1520,10 @@ class TelnetSession:
     async def _petscii_detect_handshake(self, rreader, rwriter, forward: bool = False) -> None:
         """Answer the C64 board's 'PRESS BACKSPACE/DELETE' terminal-detect prompt as a
         Commodore terminal by sending PETSCII DEL ($14), so the board switches to PETSCII
-        colour/graphics output. With `forward=True` the board's ASCII intro (connect banner +
+        color/graphics output. With `forward=True` the board's ASCII intro (connect banner +
         header + local time) is shown to the caller as it arrives, so they get a clear
         'connecting' display instead of a blank pause; the board re-draws its banner in PETSCII
-        after the $14. (forward=False keeps the old silent-consume behaviour.)"""
+        after the $14. (forward=False keeps the old silent-consume behavior.)"""
         seen = bytearray()
         prompt_seen = False
         try:
@@ -1874,9 +1874,9 @@ class TelnetSession:
 
     async def _render_botcheck(self, code: str, attempt: int, attempts: int) -> None:
         """Draw the 'type these characters' CAPTCHA box. Mirrors DH3:CNet/SysText/sys.botcheck,
-        kept <=39 columns so it renders on 40-column Commodore terminals too. Colour via Mystic
+        kept <=39 columns so it renders on 40-column Commodore terminals too. Color via Mystic
         pipe codes (|NN); NO literal '|' is used (that is the pipe-code prefix). send_ansi strips
-        the colour + converts to PETSCII for Commodore callers automatically."""
+        the color + converts to PETSCII for Commodore callers automatically."""
         # Per-terminal clear/home (send_ansi strips raw ESC for PETSCII, so clear explicitly).
         if self.term == "PETSCII":
             await self.send_raw(b"\x93")                       # PETSCII clear
@@ -1885,11 +1885,11 @@ class TelnetSession:
         W = 40
 
         def cen(colored: str) -> str:
-            # centre within W columns on the VISIBLE text (strip |NN pipe-colour codes to measure)
+            # center within W columns on the VISIBLE text (strip |NN pipe-color codes to measure)
             vis = re.sub(r"\|\d\d", "", colored)
             return " " * max(0, (W - len(vis)) // 2) + colored
 
-        bpad = " " * max(0, (W - 32) // 2)   # the box is 32 columns wide, centred
+        bpad = " " * max(0, (W - 32) // 2)   # the box is 32 columns wide, centered
         # Reserve the top line always: blank on the first try, the blinking retry notice on a
         # retry — so a failure FILLS that line instead of bumping the box down. Blink is not a
         # Mystic pipe code, so emit raw ANSI (bold/bright red + blink); PETSCII strips the ESC.
