@@ -220,20 +220,23 @@ _PET_RGB = {
     0x98: (108, 108, 108), 0x99: (154, 210, 132), 0x9a: (108, 94, 181),  0x9b: (149, 149, 149),
 }
 _FORCE_CP437 = {"\xa0": 0xDB}   # PETSCII inverse-space -> solid block (cp437 would give nbsp)
-_UNI_CP437_FALLBACK = {   # glyphs CP437 lacks -> closest CP437 byte
-    "╭": 0xDA, "╮": 0xBF, "╰": 0xC0, "╯": 0xD9, "╳": ord("X"), "╲": ord("\\"), "╱": ord("/"),
-    "▔": 0xDF, "▁": 0xDC, "▂": 0xDC, "▃": 0xDC, "▏": 0xB3, "▎": 0xB3, "▍": 0xDD, "▕": 0xDE,
-    "▖": 0xDC, "▗": 0xDC, "▘": 0xDF, "▝": 0xDF, "▚": 0xB1, "◤": 0xDF, "◥": 0xDF,
-    "●": 0x07, "✓": ord("v"), "π": 0xE3,
+# SyncTERM glyphs (from st_codepage.c petsciiu/petsciil tables) that CP437 can't draw ->
+# closest CP437 byte. Keyed by Unicode codepoint (see _uni_to_cp437 using ord()). Half/full
+# blocks (U+2580 full, U+2584 ▄, U+2580 ▀, U+258C ▌, U+2590 ▐) ARE in CP437 and map exactly
+# via .encode('cp437'); these are only the approximations (quadrants, diagonals, one-eighth
+# lines, legacy-computing partials) for what CP437 physically lacks.
+_UNI_CP437_FALLBACK = {   # SyncTERM glyphs CP437 lacks -> closest CP437 byte
+    0x00A0:0xDB, 0x2190:0x3C, 0x2191:0x5E, 0x256D:0xDA, 0x256E:0xBF, 0x256F:0xD9,
+    0x2570:0xC0, 0x2571:0xB1, 0x2572:0xB1, 0x2573:0xB1, 0x2581:0xDC, 0x2582:0xDC,
+    0x2583:0xDC, 0x258D:0xDD, 0x258E:0xB3, 0x258F:0xB3, 0x2594:0xDF, 0x2595:0xDE,
+    0x2596:0xDC, 0x2597:0xDC, 0x2598:0xDF, 0x259A:0xB1, 0x259D:0xDF, 0x25CB:0x6F,
+    0x25CF:0xF9, 0x25E4:0xB2, 0x25E5:0xB2, 0x2660:6, 0x2663:5, 0x2665:3,
+    0x2666:4, 0x2713:0xFB, 0xFFFD:0x3F, 0x1FB70:0xB3, 0x1FB71:0xB3, 0x1FB72:0xB3,
+    0x1FB74:0xB3, 0x1FB75:0xB3, 0x1FB76:0xB3, 0x1FB77:0xB3, 0x1FB78:0xB3, 0x1FB7A:0xB3,
+    0x1FB7B:0xB3, 0x1FB7C:0xDC, 0x1FB7D:0xDF, 0x1FB7E:0xDF, 0x1FB7F:0xDC, 0x1FB82:0xDF,
+    0x1FB83:0xDF, 0x1FB87:0xDE, 0x1FB88:0xDE, 0x1FB8C:0xDD, 0x1FB8F:0xB1, 0x1FB96:0xB1,
+    0x1FB98:0xB1, 0x1FB99:0xB1,
 }
-# C64 custom (private-use) graphics -> nearest CP437 line/block (one-eighth lines, shaded/quarter blocks)
-_UNI_CP437_FALLBACK.update({chr(c): v for c, v in {
-    0xf122:0xC4,0xf123:0xC4,0xf124:0xC4,0xf125:0xC4,0xf13b:0xC4,   # horizontals -> ─
-    0xf126:0xB3,0xf127:0xB3,0xf128:0xB3,0xf129:0xB3,0xf13c:0xB3,   # verticals -> │
-    0xf12a:0xC0,0xf12b:0xDA,0xf12c:0xBF,0xf12d:0xD9,               # eighth corners
-    0xf12e:0xDD,0xf12f:0xDC,                                       # left/lower half shade -> ▌ ▄
-    0xf130:0xDE,0xf131:0xDE,0xf132:0xDF,0xf133:0xDF,               # right/upper quarter blocks -> ▐ ▀
-}.items()})
 
 
 
@@ -243,7 +246,7 @@ def _uni_to_cp437(ch: str) -> int:
     try:
         return ch.encode("cp437")[0]
     except Exception:
-        return _UNI_CP437_FALLBACK.get(ch, 0x3F)   # '?'
+        return _UNI_CP437_FALLBACK.get(ord(ch), 0x3F)   # keyed by codepoint; '?' if unmapped
 
 
 class PetsciiToAnsi:
@@ -616,7 +619,7 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                     )
                     desc = parts[5] if len(parts) >= 6 else ""
                     charset = parts[6].upper() if len(parts) >= 7 and parts[6] else "ASCII"
-                    if charset not in ("ASCII", "PETSCII", "CHOICE"):
+                    if charset not in ("ASCII", "PETSCII", "CHOICE", "AMIGA"):
                         charset = "ASCII"
                     if hotkey in ("L", "P", "Q"):
                         logging.warning(
@@ -1473,11 +1476,13 @@ class TelnetSession:
         except Exception:
             pass
 
-    async def _petscii_detect_handshake(self, rreader, rwriter) -> None:
+    async def _petscii_detect_handshake(self, rreader, rwriter, forward: bool = False) -> None:
         """Answer the C64 board's 'PRESS BACKSPACE/DELETE' terminal-detect prompt as a
         Commodore terminal by sending PETSCII DEL ($14), so the board switches to PETSCII
-        colour/graphics output. The board's ASCII intro is consumed (not shown to the caller);
-        the board re-draws its banner in PETSCII after the switch."""
+        colour/graphics output. With `forward=True` the board's ASCII intro (connect banner +
+        header + local time) is shown to the caller as it arrives, so they get a clear
+        'connecting' display instead of a blank pause; the board re-draws its banner in PETSCII
+        after the $14. (forward=False keeps the old silent-consume behaviour.)"""
         seen = bytearray()
         prompt_seen = False
         try:
@@ -1489,6 +1494,12 @@ class TelnetSession:
                 chunk = await asyncio.wait_for(rreader.read(1024), timeout=(2.0 if prompt_seen else 12.0))
                 if not chunk:
                     break
+                if forward:                       # show the connect banner/header to the caller
+                    try:
+                        self.writer.write(chunk)
+                        await self.writer.drain()
+                    except Exception:
+                        pass
                 seen += self._strip_telnet_iac(chunk)
                 if b"DELETE" in seen.upper() or b"BACKSPACE" in seen.upper():
                     prompt_seen = True
@@ -1501,6 +1512,158 @@ class TelnetSession:
                          prompt_seen, len(seen))
         except Exception:
             pass
+
+    async def _amiga_petscii_handshake(self, rreader, rwriter, width: str = "4") -> None:
+        """Drive the C-Net/5 Amiga board (board 1) into native PETSCII for a Commodore caller.
+        Unlike the C64 DS2 board, C-Net/5 waits for a keypress before it runs terminal
+        detection, then sends ESC[6n to sniff ANSI and prints 'PRESS BACKSPACE/DELETE:'. We:
+          1. let the welcome settle, then send CR to start detection,
+          2. answer the DELETE prompt with PETSCII DEL $14 ('COLOR GRAPHICS MODE ENGAGED'),
+          3. answer the following 'TERMINAL WIDTH (40/80) [4/8]:' prompt with `width`
+             (4 = 40-column PETSCII, 8 = 80-column). A PETSCII caller is 40-col -> "4".
+        The ASCII/detect chatter is consumed; the board redraws in PETSCII afterwards."""
+        # 1. drain the welcome until the board goes idle, then nudge detection with a CR
+        try:
+            while True:
+                await asyncio.wait_for(rreader.read(1024), timeout=1.5)
+        except asyncio.TimeoutError:
+            pass
+        try:
+            rwriter.write(b"\r")
+            await rwriter.drain()
+        except Exception:
+            return
+        # 2. wait for the BACKSPACE/DELETE detect prompt, then identify as Commodore ($14)
+        seen = bytearray()
+        got_prompt = False
+        try:
+            while True:
+                chunk = await asyncio.wait_for(rreader.read(1024), timeout=(2.0 if got_prompt else 10.0))
+                if not chunk:
+                    break
+                seen += self._strip_telnet_iac(chunk)
+                if b"DELETE" in seen.upper() or b"BACKSPACE" in seen.upper():
+                    got_prompt = True
+        except asyncio.TimeoutError:
+            pass
+        try:
+            rwriter.write(b"\x14")
+            await rwriter.drain()
+            logging.info("Amiga PETSCII handshake: sent $14 (prompt_seen=%s)", got_prompt)
+        except Exception:
+            return
+        # 3. answer the 'TERMINAL WIDTH (40/80) [4/8]:' prompt with the caller's column width
+        wseen = bytearray()
+        try:
+            while True:
+                chunk = await asyncio.wait_for(rreader.read(1024), timeout=3.0)
+                if not chunk:
+                    break
+                wseen += self._strip_telnet_iac(chunk)
+                up = wseen.upper()
+                if b"WIDTH" in up or b"(40/80)" in up or b"[4/8]" in up or b"4/8" in up:
+                    rwriter.write(width.encode("ascii"))
+                    await rwriter.drain()
+                    logging.info("Amiga PETSCII handshake: answered width prompt with '%s'", width)
+                    break
+        except asyncio.TimeoutError:
+            pass
+
+    async def _request_screenmode(self, mode_type: int) -> bool:
+        """Ask a SyncTERM-class caller to switch its connected SCREEN MODE via the SyncTERM
+        ScreenMode APC -- `ESC _ SyncTERM:ScreenMode;<type> ESC \\` in ANSI-BBS framing.
+        Types: 30=PETSCII C64, 31=C128 40-col, 32=C128 80-col, 0=ECMA-48/ANSI (restore).
+        Returns True only if the terminal replies `...SyncTERM:ScreenMode;<result>;<engine>;<ok>`
+        with ok=1 -- i.e. it now renders that mode natively. Returns False on an ok=0 refusal or
+        on timeout (a terminal that doesn't speak the APC stays in its current mode). Telnet
+        callers only. Lets the GATE put an ANSI caller into native PETSCII with no client change.
+        """
+        if self.is_inbound_ssh:
+            return False
+        req = b"\x1b_SyncTERM:ScreenMode;" + str(int(mode_type)).encode("ascii") + b"\x1b\\"
+        try:
+            self.writer.write(req)
+            await self.writer.drain()
+        except Exception:
+            return False
+        buf = bytearray()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                chunk = await asyncio.wait_for(self.reader.read(256),
+                                               timeout=max(0.05, deadline - time.monotonic()))
+            except (asyncio.TimeoutError, Exception):
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if b"SyncTERM:ScreenMode" in buf and (b"\x1b\\" in buf or b"\x9c" in buf):
+                try:
+                    body = bytes(buf).split(b"SyncTERM:ScreenMode", 1)[1]
+                    body = body.split(b"\x1b\\", 1)[0].split(b"\x9c", 1)[0]
+                    fields = body.decode("ascii", "ignore").strip().strip(";").split(";")
+                    ok = bool(fields) and fields[-1].strip() == "1"
+                except Exception:
+                    ok = True   # got a ScreenMode reply but couldn't parse -> treat as ack
+                logging.info("ScreenMode APC type=%s -> ack=%s", mode_type, ok)
+                return ok
+        logging.info("ScreenMode APC type=%s -> no reply (terminal lacks the APC)", mode_type)
+        return False
+
+    async def _c128_choice_handshake(self, rreader, rwriter):
+        """Board 3 (C-Net 128, CHOICE): the board shows 'SELECT YOUR GRAPHICS --
+        [INST/DEL]=Commodore, [ESC]=ANSI'. Forward that prompt to the caller, let THEM pick:
+          * DEL ($14, or Backspace/Delete) -> select Commodore on the board; if the caller's
+            terminal speaks the SyncTERM ScreenMode APC, switch it into native C128 PETSCII
+            (type 31, 40-col) and pass the board's bytes RAW -- pixel-perfect, same as the C64
+            board. If the terminal doesn't answer the APC, fall back to the live PETSCII->ANSI
+            transcode so an ANSI terminal still sees it.
+          * ESC ($1B, the default) -> select ANSI on the board; native ANSI passthrough.
+        Returns (transform_out, transform_in, apc_switched)."""
+        # 1. forward the board's FULL opening screen to the caller -- its banner, LOADING,
+        #    and its own 'SELECT YOUR GRAPHICS -- [INST/DEL]=C64/128  [ESC]=ANSI' prompt -- then
+        #    let it idle so the caller can read it. Wait up to 12s between chunks BEFORE the
+        #    prompt (the board has LOADING pauses); only a short idle AFTER the prompt appears.
+        #    The board's own prompt is clear, so we do NOT inject one of our own.
+        seen = bytearray()
+        prompt_seen = False
+        try:
+            while True:
+                chunk = await asyncio.wait_for(rreader.read(1024), timeout=(1.5 if prompt_seen else 12.0))
+                if not chunk:
+                    break
+                self.writer.write(chunk)
+                await self.writer.drain()
+                seen += self._strip_telnet_iac(chunk)
+                up = seen.upper()
+                if b"SELECT YOUR" in up or b"[ESC]" in up or b"INST/DEL" in up:
+                    prompt_seen = True
+        except asyncio.TimeoutError:
+            pass
+        # 2. read the caller's choice (Commodore = DEL/$14/Backspace; anything else = ANSI)
+        key = b""
+        try:
+            key = await asyncio.wait_for(self.reader.read(16),
+                                         timeout=max(15, self.cfg.idle_timeout or 180))
+        except asyncio.TimeoutError:
+            pass
+        commodore = any(b in (0x14, 0x08, 0x7f) for b in key) and 0x1b not in key
+        # 3. forward the selection to the board ($14 for Commodore, else the key incl. ESC)
+        board_key = b"\x14" if commodore else (key if key else b"\x1b")
+        try:
+            rwriter.write(board_key)
+            await rwriter.drain()
+        except Exception:
+            pass
+        # 4. pick the rendering path
+        if commodore and self.term == "ANSI":
+            if await self._request_screenmode(31):      # 31 = C128 40-column PETSCII
+                logging.info("C128 choice: Commodore + ScreenMode APC ack -> native PETSCII")
+                return None, None, True                  # raw native PETSCII, restore ANSI later
+            logging.info("C128 choice: Commodore, terminal lacks APC -> PETSCII transcode")
+            return PetsciiToAnsi().feed, ansi_input_to_petscii, False
+        # ESC/ANSI (or a native Commodore caller) -> raw passthrough
+        return None, None, False
 
     async def connect_to_bbs(self, entry: BBSEntry) -> None:
         """Route caller to either an SSH BBS or a Telnet BBS based on the entry's mode."""
@@ -1555,29 +1718,73 @@ class TelnetSession:
             await self.read_key(timeout=30)
             return
 
-        await self.send_ansi(f"|10Connected! Handing off session to {entry.name}...|07\r\n\r\n")
+        await self.send_ansi(f"|10Connected to {entry.name}.|07\r\n\r\n")
 
         transform_out = transform_in = None
+        restore_screenmode = False
         if entry.charset == "PETSCII":
-            # Drive the C64 board into PETSCII (answer its terminal-detect as a Commodore term)
-            await self._petscii_detect_handshake(remote_reader, remote_writer)
-            if self.term == "ANSI":
-                # ANSI caller: live-transcode the board's PETSCII to ANSI/CP437, and translate
-                # the caller's keystrokes back to PETSCII. (A PETSCII caller gets it raw.)
+            # C64 board (PETSCII-only). Serve the caller in the best way its terminal allows:
+            #  * native Commodore caller (40-col PETSCII) -> raw passthrough (authentic).
+            #  * ANSI caller -> FIRST try to flip its terminal into native PETSCII C64 mode via
+            #    the SyncTERM ScreenMode APC (ESC _ SyncTERM:ScreenMode;30 ESC \). If the
+            #    terminal acknowledges (SyncTERM 2.0+), we pass the board's PETSCII RAW and it
+            #    renders pixel-perfect in the terminal's real C64 font -- this IS the RoFGate
+            #    idea: the GATE switches the caller into 40-col PETSCII without the user touching
+            #    their terminal. If no ack (RGTerm/NetRunner/Mystic-style ANSI), fall back to the
+            #    live PETSCII->ANSI/CP437 transcoder so the C64 screen still shows in 40 columns.
+            petscii_native = (self.term == "PETSCII")
+            # Show the board's connect banner/header (+ local time) to an ANSI caller FIRST, in
+            # their current ANSI mode, so they get a clear "connecting" display -- then drive the
+            # Commodore detect ($14):
+            await self._petscii_detect_handshake(remote_reader, remote_writer,
+                                                  forward=(self.term == "ANSI"))
+            # Now switch an APC-capable ANSI terminal into native PETSCII so the board's post-$14
+            # PETSCII output renders correctly (this resets the screen, then the board redraws):
+            if self.term == "ANSI" and await self._request_screenmode(30):
+                petscii_native = True          # terminal is now rendering native PETSCII C64
+                restore_screenmode = True       # ...put it back to ANSI when the board drops
+            if not petscii_native:
                 transform_out = PetsciiToAnsi().feed
                 transform_in = ansi_input_to_petscii
+        elif entry.charset == "AMIGA":
+            # C-Net/5 Amiga board (board 1): dual-mode (ANSI 80 + PETSCII 40/80). A Commodore
+            # (40-col) caller is driven into native PETSCII via the DELETE + width handshake;
+            # an ANSI caller gets raw passthrough (the board auto-detects ANSI via ESC[6n and
+            # runs its own [A]/[C]/[I]/[S] preferences menu). No transcoding either way.
+            if self.term == "PETSCII":
+                await self._amiga_petscii_handshake(remote_reader, remote_writer, width="4")
+            # transform_out / transform_in stay None -> raw native passthrough.
         elif entry.charset == "CHOICE":
-            # Board drives its own ANSI/PETSCII selection (C-Net 128: [INST/DEL]=Commodore,
-            # [ESC]=ANSI). Watch the caller's choice: an ANSI caller who picks ANSI (ESC) gets
-            # the board's native ANSI raw; one who picks Commodore ($14) gets the board's PETSCII
-            # transcoded to ANSI so it actually renders. Backspace/Delete -> $14 (selection+delete).
-            c128 = C128Session(self.term == "ANSI")
-            transform_out = c128.out
-            transform_in = c128.inp
+            # C-Net 128 board: it shows 'SELECT YOUR GRAPHICS -- [INST/DEL]=Commodore, [ESC]=ANSI'
+            # and the CALLER picks. For an ANSI caller we forward that prompt, read the choice, and:
+            #   DEL -> native PETSCII via the SyncTERM ScreenMode APC (pixel-perfect, same as the
+            #          C64 board), falling back to a PETSCII->ANSI transcode if the terminal can't
+            #          do the APC; ESC -> native ANSI passthrough.
+            # A native Commodore (PETSCII) caller gets raw passthrough and drives the menu itself.
+            if self.term == "ANSI":
+                transform_out, transform_in, apc_switched = await self._c128_choice_handshake(
+                    remote_reader, remote_writer)
+                restore_screenmode = apc_switched
         board_t0 = time.monotonic()
         await self._bridge_streams(remote_reader, remote_writer, strip_iac=False,
                                    transform_out=transform_out, transform_in=transform_in)
         board_dur = time.monotonic() - board_t0
+
+        if restore_screenmode:
+            # We switched the caller into native PETSCII for this board. Try to switch it back
+            # to ANSI (ECMA-48) for the gateway menu. BUT SyncTERM's PETSCII mode can't parse
+            # the return APC ("PETSCII has no return command"), so the switch-back usually does
+            # NOT take -- the terminal stays in 40-col PETSCII. If the restore isn't acked, mark
+            # the caller PETSCII so the gateway re-renders its 40-col PETSCII menu (which the
+            # stuck terminal CAN display) instead of a garbled 80-col ANSI screen.
+            if not await self._request_screenmode(0):
+                # SyncTERM's PETSCII mode can't switch back to ANSI, so the terminal is stuck in
+                # 40-col PETSCII. Rather than strand the caller in PETSCII for every other board,
+                # log them off now -- a fresh reconnect starts clean in ANSI.
+                self._force_logoff = True
+                logging.info("Caller %s:%s left %s in native PETSCII (APC restore unacked) -> "
+                             "logging off so they reconnect fresh in ANSI",
+                             self.client_ip, self.client_port, entry.name)
 
         try:
             remote_writer.close()
@@ -1878,6 +2085,16 @@ class TelnetSession:
 
                 if target_entry is not None:
                     await self.connect_to_bbs(target_entry)
+                    if getattr(self, "_force_logoff", False):
+                        # Terminal is stuck in native PETSCII (SyncTERM can't switch it back to
+                        # ANSI). Log the caller off -- a fresh reconnect starts clean in ANSI --
+                        # rather than stranding them in 40-col PETSCII for every other board.
+                        try:
+                            await self.send_raw(ascii_to_petscii(
+                                "\r\rTHANKS FOR CALLING! RECONNECT FOR THE ANSI MENU.\r"))
+                        except Exception:
+                            pass
+                        break
                     if not self.cfg.return_after_disconnect:
                         break
                     # Pause so the caller can read the board's logoff screen before the menu
