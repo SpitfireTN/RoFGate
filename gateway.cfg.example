@@ -99,6 +99,11 @@ MENU_WIDTH = 76
 # 40 columns (works on ANSI and Commodore/PETSCII). Allowlisted IPs are exempt; a
 # failed/timed-out challenge drops the caller and logs a line fail2ban can ban on.
 BOTCHECK = FALSE
+# BOTCHECK_STYLE: CODE (default) = type a short random code. BACKSPACE = the ROF CAPTCHA:
+# press Backspace/DEL twice -- the key both proves a human AND identifies the terminal
+# (PETSCII INST/DEL=$14 vs ANSI BS/DEL=$08/$7F), overriding a misleading TTYPE (e.g. RGTerm
+# reports "ANSI-BBS" even in C64 mode) so the menu that follows is always the right flavor.
+BOTCHECK_STYLE = CODE
 BOTCHECK_EXEMPT_ALLOWLIST = TRUE   # FALSE lets you test the CAPTCHA from your own allowlisted IP
 BOTCHECK_LEN = 5
 BOTCHECK_ATTEMPTS = 2
