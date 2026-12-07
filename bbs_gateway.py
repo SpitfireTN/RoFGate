@@ -1060,14 +1060,25 @@ class TelnetSession:
                     return "PGDN"
 
             ch = clean[0]
+            # Terminal-flavor evidence from the raw keystrokes (applied when the
+            # captcha is passed): PETSCII INST/DEL ($14) and shifted PETSCII
+            # letters ($C1-$DA) only ever come from Commodore terminals; BS/DEL
+            # ($08/$7F) and lowercase ASCII only from PC/ANSI terminals.
+            for _b in clean:
+                if _b == 0x14 or 0xC1 <= _b <= 0xDA:
+                    self.term_evidence_pet = getattr(self, "term_evidence_pet", 0) + 1
+                elif _b in (0x08, 0x7F) or 0x61 <= _b <= 0x7A:
+                    self.term_evidence_ansi = getattr(self, "term_evidence_ansi", 0) + 1
             if ch in (13, 10):
                 return "ENTER"
-            if ch in (8, 127):
+            if ch in (8, 0x14, 127):          # $14 = PETSCII INST/DEL
                 return "BACKSPACE"
             if ch == 27:
                 return "ESC"
             if 32 <= ch <= 126:
                 return chr(ch)
+            if 0xC1 <= ch <= 0xDA:            # shifted PETSCII letter -> A-Z
+                return chr(ch - 0x80)
 
     async def prompt_line(self, prompt_text: str, default: str = "", mask: bool = False, max_len: int = 32, timeout: float = 60, upper: bool = False) -> Optional[str]:
         """Interactive single-line input prompt (SSH username/password, botcheck answer, ...).
@@ -2033,6 +2044,14 @@ class TelnetSession:
             if answer is None:
                 break                                  # timeout / ESC / disconnect
             if answer.strip().upper() == code:
+                pet = getattr(self, "term_evidence_pet", 0)
+                ansi = getattr(self, "term_evidence_ansi", 0)
+                verdict = "PETSCII" if pet > ansi else "ANSI" if ansi > pet else None
+                if verdict and verdict != self.term:
+                    logging.info(
+                        "[BOTCHECK] typing evidence corrects terminal %s -> %s (pet=%d ansi=%d)",
+                        self.term, verdict, pet, ansi)
+                    self.term = verdict
                 logging.info("[BOTCHECK] Passed challenge from %s", self.client_ip)
                 await self._botcheck_welcome()
                 await asyncio.sleep(3)              # old sys.botcheck \w3 pause before the menu
