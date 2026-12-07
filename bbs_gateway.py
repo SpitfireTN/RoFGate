@@ -1730,7 +1730,7 @@ class TelnetSession:
             return
         if self.term == "PETSCII":
             await self.send_raw(
-                bytes([PET_CLEAR]) + ascii_to_petscii(f"CONNECTING TO {entry.name.upper()}...\r")
+                bytes([PET_CLEAR]) + ascii_to_petscii(f"CONNECTING TO\r{entry.name.upper()}...\r")
             )
         else:
             disp_host = self.cfg.public_host or entry.name
@@ -1759,7 +1759,7 @@ class TelnetSession:
         except Exception as exc:
             logging.warning("Connect to %s (%s:%d) failed: %s", entry.name, clean_host, entry.port, exc)
             await self.send_ansi(
-                f"\r\n|12[!] {entry.name} is not answering right now.\r\n"
+                f"\r\n|12[!] {entry.name}\r\nis not answering right now.\r\n"
                 f"|07Press any key to return to the Gateway menu..."
             )
             await self.read_key(timeout=30)
@@ -2159,7 +2159,7 @@ class TelnetSession:
 
                 if upper_key in ("Q", "ESC"):
                     await self.send_ansi(
-                        f"|CL|14Thank you for visiting {self.cfg.gateway_title}! Disconnecting...|07\r\n"
+                        f"|CL|14Thank you for visiting\r\n{self.cfg.gateway_title}!\r\nDisconnecting...|07\r\n"
                     )
                     break
 
