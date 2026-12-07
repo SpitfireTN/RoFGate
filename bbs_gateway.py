@@ -2003,10 +2003,11 @@ class TelnetSession:
             await asyncio.sleep(3)
             return True
         logging.warning("[BOTCHECK] Failed challenge from %s (backspace)", self.client_ip)
-        try:
-            await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
-        except Exception:
-            pass
+        if not self._is_allowlisted():     # a sysop/LAN test timeout must never lock the sysop out
+            try:
+                await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
+            except Exception:
+                pass
         try:
             await self.send_raw(b"\r\nverification failed. disconnecting.\r\n")
         except Exception:
@@ -2037,10 +2038,11 @@ class TelnetSession:
                 await asyncio.sleep(3)              # old sys.botcheck \w3 pause before the menu
                 return True
         logging.warning("[BOTCHECK] Failed challenge from %s", self.client_ip)
-        try:
-            await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
-        except Exception:
-            pass
+        if not self._is_allowlisted():     # a sysop/LAN test timeout must never lock the sysop out
+            try:
+                await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
+            except Exception:
+                pass
         try:
             await self.send_ansi("\r\n|12Verification failed. Disconnecting.|07\r\n")
         except Exception:
