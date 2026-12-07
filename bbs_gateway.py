@@ -1758,9 +1758,17 @@ class TelnetSession:
             )
         except Exception as exc:
             logging.warning("Connect to %s (%s:%d) failed: %s", entry.name, clean_host, entry.port, exc)
+            # Mirrors the boards' tcpser busy.txt screens: all three boards, port 23
+            # only (the gateway is the single front door). Every line <= 40 columns.
             await self.send_ansi(
-                f"\r\n|12[!] {entry.name}\r\nis not answering right now.\r\n"
-                f"|07Press any key to return to the Gateway menu..."
+                f"\r\n|12sorry, {entry.name}\r\n"
+                f"is not answering right now.\r\n\r\n"
+                f"|14please try one of these boards:\r\n"
+                f"|07 rof i   - c-net amiga\r\n"
+                f" rof ii  - c-net 64\r\n"
+                f" rof iii - c-net 128\r\n\r\n"
+                f"|14telnet - call.rofbbs.com:23\r\n\r\n"
+                f"|07press any key for the gateway menu..."
             )
             await self.read_key(timeout=30)
             return
