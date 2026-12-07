@@ -448,6 +448,10 @@ class GatewayConfig:
     hotkey_prompt: bool = True     # ANSI_HOTKEY mode: append RoFGate's own hotkey prompt below the .ans
     public_host: str = ""  # public name shown to callers in place of real internal host:port
     terminal_prompt: bool = True  # ask the caller ANSI vs Commodore (auto-detect can't tell)
+    botcheck_style: str = "CODE"  # CODE = type a random code; BACKSPACE = press Backspace/DEL
+                                  # twice - the key also IDENTIFIES the terminal (PETSCII
+                                  # INST/DEL=$14 vs ANSI BS/DEL=$08/$7F), fixing the
+                                  # RGTerm-reports-ANSI-BBS ambiguity documented above
     menu_start_x: int = 3
     menu_start_y: int = 7
     menu_width: int = 75
@@ -736,6 +740,8 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                 cfg.public_host = val
             elif key == "TERMINAL_PROMPT":
                 cfg.terminal_prompt = parse_bool(val)
+            elif key == "BOTCHECK_STYLE":
+                cfg.botcheck_style = val.strip().upper()
             elif key == "MENU_START_X":
                 cfg.menu_start_x = max(1, int(val))
             elif key == "MENU_START_Y":
@@ -1927,11 +1933,85 @@ class TelnetSession:
         ]
         await self.send_ansi("\r\n".join(lines))
 
+    async def _botcheck_backspace(self) -> bool:
+        """ROF CAPTCHA (BOTCHECK_STYLE=BACKSPACE): the caller presses Backspace/DEL twice.
+        One key proves a human AND identifies the terminal: a Commodore term sends PETSCII
+        INST/DEL ($14), a PC/ANSI term sends BS ($08) or DEL ($7F). This corrects the
+        TTYPE ambiguity (RGTerm in PETSCII mode reports "ANSI-BBS") before any themed
+        screen is drawn, so the menu that follows is always the right flavor.
+        The challenge screen itself is deliberately PLAIN dual-safe ASCII (lowercase, no
+        ESC, no PETSCII controls): until the first press the flavor cannot be trusted."""
+        if self.cfg.botcheck_exempt_allowlist and self._is_allowlisted():
+            return True
+        challenge = (
+            "\r\n\r\n"
+            "  reign of fire bbs group\r\n"
+            "  rofbbs.com\r\n"
+            "\r\n"
+            "  rof captcha:\r\n"
+            "  press backspace (inst/del) twice\r\n"
+            "  to enter the gateway...\r\n"
+        )
+        await self.send_raw(challenge.encode("ascii"))
+        presses = 0
+        # Credit backspace presses the terminal gate already captured.
+        for b in getattr(self, "_early_gate_keys", b""):
+            if b in (0x14, 0x08, 0x7F) and presses < 2:
+                self.term = "PETSCII" if b == 0x14 else "ANSI"
+                presses += 1
+        deadline = asyncio.get_event_loop().time() + max(10, self.cfg.botcheck_timeout)
+        if presses >= 2:
+            logging.info("[BOTCHECK] Passed challenge from %s (backspace-early, term=%s)",
+                         self.client_ip, self.term)
+            await self._botcheck_welcome()
+            await asyncio.sleep(3)
+            return True
+        while presses < 2:
+            left = deadline - asyncio.get_event_loop().time()
+            if left <= 0:
+                break
+            try:
+                raw = await asyncio.wait_for(self.reader.read(64), timeout=left)
+            except asyncio.TimeoutError:
+                break
+            if not raw:
+                break
+            clean = raw if self.is_inbound_ssh else self._strip_telnet_iac(raw)
+            for b in clean:
+                if b in (0x14, 0x08, 0x7F):
+                    kt = "PETSCII" if b == 0x14 else "ANSI"
+                    if presses == 0 and kt != self.term:
+                        logging.info(
+                            "[BOTCHECK] %s keypress corrects terminal %s -> %s",
+                            self.client_ip, self.term, kt)
+                    self.term = kt
+                    presses += 1
+                    if presses >= 2:
+                        break
+        if presses >= 2:
+            logging.info("[BOTCHECK] Passed challenge from %s (backspace, term=%s)",
+                         self.client_ip, self.term)
+            await self._botcheck_welcome()
+            await asyncio.sleep(3)
+            return True
+        logging.warning("[BOTCHECK] Failed challenge from %s (backspace)", self.client_ip)
+        try:
+            await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
+        except Exception:
+            pass
+        try:
+            await self.send_raw(b"\r\nverification failed. disconnecting.\r\n")
+        except Exception:
+            pass
+        return False
+
     async def _botcheck(self) -> bool:
         """Human CAPTCHA shown BEFORE the menu: the caller must type a short random code.
         Stops menu-scraping bots that pass the terminal gate but never interact. Allowlisted
         IPs (sysop/LAN) are exempt. On failure the caller is dropped and ban-logged so the
         `rofgate` fail2ban jail escalates it to a firewall ban."""
+        if self.cfg.botcheck_style == "BACKSPACE":
+            return await self._botcheck_backspace()
         if self.cfg.botcheck_exempt_allowlist and self._is_allowlisted():
             return True
         alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O/1/I/L ambiguity
@@ -1991,6 +2071,13 @@ class TelnetSession:
         stripped = clean.strip(b"\r\n\x00 ")
         if not stripped:
             return False                      # bare CR/LF/space from a terminal -> allow
+        # BACKSPACE-style captcha: early Backspace/DEL/INST-DEL presses are an eager
+        # human answering the captcha, never a probe. Stash them so the captcha can
+        # credit the presses (and learn the terminal flavor from them).
+        if (self.cfg.botcheck and self.cfg.botcheck_style == "BACKSPACE"
+                and all(b in (0x14, 0x08, 0x7f) for b in stripped)):
+            self._early_gate_keys = bytes(stripped)
+            return False
         up = stripped.upper()
         looks_bad = (
             any(up.startswith(sig) for sig in self._PROBE_SIGNATURES)
