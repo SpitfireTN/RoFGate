@@ -970,6 +970,10 @@ class TelnetSession:
                 break
             idle = 0
             payload, events, sub_ttype, sub_naws = self._parse_iac_stream(chunk)
+            if events or sub_ttype or sub_naws:
+                # Caller answers telnet negotiation => its 0xFF data bytes arrive
+                # IAC-escaped (RFC 856) and board 0xFF bytes must be escaped back.
+                self.caller_is_telnet = True
             early += payload
             for verb, opt in events:
                 if verb == WILL and opt == OPT_TTYPE and not asked:
@@ -1469,7 +1473,8 @@ class TelnetSession:
                 pass
 
     async def _bridge_streams(self, remote_reader, remote_writer, strip_iac: bool = False,
-                              transform_out=None, transform_in=None) -> None:
+                              transform_out=None, transform_in=None,
+                              escape_iac: bool = False) -> None:
         """Bidirectionally pipe bytes between caller and downstream BBS.
         transform_out(board->caller) and transform_in(caller->board) optionally rewrite the
         stream (e.g. live PETSCII<->ANSI transcoding for a mismatched caller/board charset)."""
@@ -1495,6 +1500,8 @@ class TelnetSession:
                     if not data:
                         break
                     out = transform_out(data) if transform_out else data
+                    if escape_iac and out:
+                        out = out.replace(b"\xff", b"\xff\xff")   # RFC 856 toward the caller
                     if out:
                         self.writer.write(out)
                         await self.writer.drain()
@@ -1831,8 +1838,15 @@ class TelnetSession:
                 transform_out, transform_in, apc_switched = await self._c128_choice_handshake(
                     remote_reader, remote_writer)
                 restore_screenmode = apc_switched
+        # LOCAL boards are raw TCP (tcpser/ip232): a telnet caller's 0xFF data arrives
+        # IAC-escaped and MUST be decoded toward the board, and board 0xFF bytes must be
+        # re-escaped toward the caller -- otherwise binary transfers corrupt at every $FF
+        # (upload dies at the file's first $FF-bearing block; downloads mirror it).
+        # Raw (non-telnet) callers and EXTERNAL telnet boards keep verbatim passthrough.
+        tn = (entry.scope == "LOCAL" and not self.is_inbound_ssh
+              and getattr(self, "caller_is_telnet", False))
         board_t0 = time.monotonic()
-        await self._bridge_streams(remote_reader, remote_writer, strip_iac=False,
+        await self._bridge_streams(remote_reader, remote_writer, strip_iac=tn, escape_iac=tn,
                                    transform_out=transform_out, transform_in=transform_in)
         board_dur = time.monotonic() - board_t0
 
