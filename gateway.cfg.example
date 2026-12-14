@@ -58,6 +58,13 @@ IDLE_TIMEOUT = 180
 CONNECT_TIMEOUT = 15
 RETURN_AFTER_DISCONNECT = TRUE
 
+# PETSCII_SCREENMODE: an ANSI caller picking a PETSCII (C64) board is switched into the terminal's
+# native C64 mode (SyncTERM ScreenMode APC) for the authentic 40-col look. SyncTERM cannot always
+# switch back, so an unconfirmed restore logs the caller off to reconnect fresh in ANSI.
+# FALSE = never switch: ANSI callers stay ANSI throughout and see the C64 board through the
+# gateway's live PETSCII->ANSI transcoder instead.
+PETSCII_SCREENMODE = TRUE
+
 # ===========================================================================
 # SECURITY / ANTI-SPAM
 # ===========================================================================
