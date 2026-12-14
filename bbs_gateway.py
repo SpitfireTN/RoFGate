@@ -2083,6 +2083,9 @@ class TelnetSession:
             answer = await self.prompt_line("", max_len=n + 4, timeout=self.cfg.botcheck_timeout, upper=True)
             if answer is None:
                 break                                  # timeout / ESC / disconnect
+            if answer.strip().upper() != code:
+                logging.warning("[BOTCHECK] mismatch from %s: got %r want %r",
+                                self.client_ip, answer[:16], code)
             if answer.strip().upper() == code:
                 pet = getattr(self, "term_evidence_pet", 0)
                 ansi = getattr(self, "term_evidence_ansi", 0)
