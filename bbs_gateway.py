@@ -2283,6 +2283,26 @@ class TelnetSession:
             return True
         return False
 
+    async def _probe_ansi(self, wait: float = 1.5) -> bool:
+        """Send ESC[6n (report cursor position) and wait up to `wait` seconds for an
+        ESC[row;colR reply. Any ANSI terminal answers automatically; CCGMS and other
+        PETSCII terminals ignore it (they may show "[6n" briefly; the CAPTCHA's PETSCII
+        clear wipes it). Bytes that are not the reply (a stray keypress) are discarded."""
+        await self.send_raw(b"\x1b[6n")
+        buf = b""
+        loop = asyncio.get_running_loop(); end = loop.time() + wait
+        while (left := end - loop.time()) > 0:
+            try:
+                raw = await asyncio.wait_for(self.reader.read(64), timeout=left)
+            except asyncio.TimeoutError:
+                break
+            if not raw:
+                break
+            buf += self._strip_telnet_iac(raw)
+            if re.search(rb"\x1b\[\d+;\d+R", buf):
+                return True
+        return False
+
     async def _choose_terminal(self, default: str) -> str:
         """Ask the caller ANSI vs Commodore and return the chosen term class. Needed because
         no telnet signal reliably distinguishes a Commodore terminal (RGTerm reports an 80-col
@@ -2319,6 +2339,20 @@ class TelnetSession:
                 auto = "ANSI"
             else:
                 auto = classify_term(ttype, self.cfg.default_term)
+                t = (ttype or "").upper()
+                if (not self.is_inbound_ssh and not naws
+                        and not any(h in t for h in _PETSCII_TTYPE_HINTS)):
+                    # No width reported: ask the terminal itself. A TTYPE alone is not
+                    # trusted -- a WiFi modem answers telnet negotiation as "VT100" on behalf
+                    # of CCGMS. ANSI terminals answer a cursor-position query at once (no
+                    # delay for them); PETSCII terminals stay silent.
+                    auto = "ANSI" if await self._probe_ansi() else "PETSCII"
+                    if auto == "PETSCII":
+                        # Whatever follows the probe gets garbled or swallowed on CCGMS over a
+                        # WiFi modem (first the first CAPTCHA drawing, then "Connecting..." and
+                        # the top line). Feed it two disposable blank lines, paced, and pause.
+                        await asyncio.sleep(0.5)   # padding now follows "Connecting..." in _botcheck
+                    logging.info("Caller %s:%s ANSI probe -> %s", self.client_ip, self.client_port, auto)
             if self.cfg.terminal_prompt and not self.is_inbound_ssh:
                 self.term = await self._choose_terminal(auto)
             else:
