@@ -74,6 +74,10 @@ MAX_TOTAL_NODES = 16
 RATE_LIMIT_CONNECTIONS = 4
 RATE_LIMIT_WINDOW = 60
 AUTO_BAN_DURATION = 1800
+# AUTO_BAN = FALSE turns off EVERY ban -- terminal gate, CAPTCHA, bounce detector and rate
+# limit. The CAPTCHA, the probe drop and the connection limits still apply; a caller who
+# fails simply tries again. (SECURITY_ENABLED is not this switch: it disables the CAPTCHA too.)
+AUTO_BAN = TRUE
 DENYLIST_FILE = denylist.txt
 ALLOWLIST_FILE = allowlist.txt
 

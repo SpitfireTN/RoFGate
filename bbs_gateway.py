@@ -472,6 +472,11 @@ class GatewayConfig:
     rate_limit_connections: int = 5
     rate_limit_window: int = 60
     auto_ban_duration: int = 900
+    # 2026-12-09 (sysop): AUTO_BAN = FALSE turns off EVERY ban -- gate, CAPTCHA, bounce
+    # and rate-limit. The CAPTCHA, the probe drop and the connection limits still apply;
+    # a caller who fails simply has to try again. SECURITY_ENABLED is NOT the switch for
+    # this: turning that off also turns off the CAPTCHA.
+    auto_ban: bool = True
     denylist_file: str = "denylist.txt"
     allowlist_file: str = "allowlist.txt"
     mystic_data_path: str = ""
@@ -564,7 +569,9 @@ class SecurityManager:
             if self._match_ip_in_entries(ip_str, denylist_entries):
                 return False, "DENYLIST"
 
-            # 3. Active Auto-Ban check
+            # 3. Active Auto-Ban check (none at all when AUTO_BAN = FALSE)
+            if not cfg.auto_ban:
+                self.banned_ips.clear()
             if ip_str in self.banned_ips:
                 if now < self.banned_ips[ip_str]:
                     rem = int(self.banned_ips[ip_str] - now)
@@ -585,6 +592,8 @@ class SecurityManager:
             history.append(now)
             self.connection_history[ip_str] = history
             if len(history) > cfg.rate_limit_connections:
+                if not cfg.auto_ban:
+                    return False, "RATE_LIMIT"   # refuse this one; no ban
                 self.banned_ips[ip_str] = now + cfg.auto_ban_duration
                 return False, f"RATE_LIMIT:{cfg.auto_ban_duration}"
 
@@ -781,6 +790,8 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                 cfg.rate_limit_connections = max(1, int(val))
             elif key == "RATE_LIMIT_WINDOW":
                 cfg.rate_limit_window = max(5, int(val))
+            elif key == "AUTO_BAN":
+                cfg.auto_ban = parse_bool(val)
             elif key == "AUTO_BAN_DURATION":
                 cfg.auto_ban_duration = max(10, int(val))
             elif key == "DENYLIST_FILE":
@@ -887,6 +898,36 @@ class TelnetSession:
         parsed = mystic_pipe_to_ansi(text)
         await self.send_raw(parsed.encode("cp437", errors="replace"))
 
+    @staticmethod
+    def _iac_complete_len(data: bytes) -> int:
+        """Length of the leading part of `data` that holds only COMPLETE telnet
+        sequences. Anything after it is a sequence still being received (a lone IAC,
+        IAC + verb with no option, or an SB with no IAC SE yet) and must be held."""
+        i, n = 0, len(data)
+        while i < n:
+            if data[i] != IAC:
+                i += 1
+                continue
+            if i + 1 >= n:
+                return i
+            cmd = data[i + 1]
+            if cmd in (WILL, WONT, DO, DONT):
+                if i + 2 >= n:
+                    return i
+                i += 3
+            elif cmd == SB:
+                j = i + 2
+                while True:
+                    if j + 1 >= n:
+                        return i                     # no IAC SE yet
+                    if data[j] == IAC and data[j + 1] == SE:
+                        i = j + 2
+                        break
+                    j += 2 if (data[j] == IAC and data[j + 1] == IAC) else 1
+            else:
+                i += 2
+        return n
+
     def _parse_iac_stream(self, data: bytes):
         """Parse a chunk of caller input during negotiation. Returns
         (non_iac_payload, [(verb,opt),...], ttype_or_None, naws_width_or_None). Handles the
@@ -962,6 +1003,7 @@ class TelnetSession:
         naws = None
         asked = False
         idle = 0
+        pending = b""   # an incomplete IAC sequence awaiting the rest of its bytes
         # End negotiation after ~0.5s of silence (silent = non-negotiating Commodore term).
         while idle < 5:
             try:
@@ -972,6 +1014,17 @@ class TelnetSession:
             if not chunk:
                 break
             idle = 0
+            # 2026-12-09: carry an UNFINISHED telnet sequence over to the next chunk.
+            # Parsing each chunk alone turned a TTYPE reply split across two TCP writes
+            # (which the fTelnet web proxy does) into "typed" bytes, and the terminal
+            # gate banned the proxy -- locking out every web caller at once.
+            pending += chunk
+            cut = self._iac_complete_len(pending)
+            chunk, pending = pending[:cut], pending[cut:]
+            if len(pending) > 512:           # an SB that never ends is not a terminal:
+                chunk, pending = chunk + pending, b""   # let the gate see it
+            if not chunk:
+                continue
             payload, events, sub_ttype, sub_naws = self._parse_iac_stream(chunk)
             if events or sub_ttype or sub_naws:
                 # Caller answers telnet negotiation => its 0xFF data bytes arrive
@@ -1104,14 +1157,15 @@ class TelnetSession:
             if k == "BACKSPACE":
                 if buf:
                     buf.pop()
-                    await self.send_raw(b"\x08 \x08")
+                    await self.send_raw(b"\x14" if self.term == "PETSCII" else b"\x08 \x08")
                 continue
             if len(k) == 1 and len(buf) < max_len:
                 if upper:
                     k = k.upper()
                 buf.append(k)
                 echo_ch = "*" if mask else k
-                await self.send_raw(echo_ch.encode("cp437"))
+                await self.send_raw(ascii_to_petscii(echo_ch) if self.term == "PETSCII"
+                                    else echo_ch.encode("cp437"))
 
     def _resolve_ansi_path(self) -> str:
         if os.path.isabs(self.cfg.ansi_file):
@@ -1238,32 +1292,63 @@ class TelnetSession:
         )
 
     async def render_petscii_menu(self) -> None:
-        """Render a 40-column PETSCII menu with Commodore color for C64/C128 callers.
-        Letters are translated to PETSCII (case-correct) and colored with CBM control
-        codes; the screen opens in text charset ($0E) + clear ($93), lines end in CR."""
-        # 39 (not 40): a line exactly 40 chars wide auto-wraps on a 40-column Commodore
-        # screen, and the following CR then adds a blank line. Keeping lines <=39 avoids that.
-        W = 39
-        # Reign of Fire flame palette (CBM color control bytes)
-        RED = b"\x1c"; ORANGE = b"\x81"; YELLOW = b"\x9e"; WHITE = b"\x05"
-        def ln(s: str) -> bytes:
-            return ascii_to_petscii(s[:W]) + b"\r"
-        buf = bytearray([PET_TEXT_MODE, PET_CLEAR])
-        bar = "=" * W
-        buf += RED + ln(bar)
-        buf += WHITE + ln(self.cfg.gateway_title.upper().center(W).rstrip())
-        buf += YELLOW + ln("www.rofbbs.com".center(W).rstrip())
-        buf += RED + ln(bar)
-        buf += ln("")
-        buf += YELLOW + ln(" SELECT A BOARD:")
-        buf += ln("")
+        """40-column PETSCII version of the ANSI gateway menu (gateway.ans + lightbar):
+        red single-line frame (PETSCII has no double lines), shaded title and footer ends,
+        the same yellow/white/red "Reign of Fire" title, KEY header, light-red board rows
+        with white hotkeys, key help, dial-up + SSH footer. All box characters are from
+        the Commodore-key graphics set, present in both charsets. Sent at full speed."""
+        W = 37                                     # inside the frame; frame = 39 columns
+        RED, LRED, YEL, WHT = b"\x1c", b"\x96", b"\x9e", b"\x05"
+        RVS, OFF = b"\x12", b"\x92"
+        H, V = b"\xc0", b"\xdd"
+        TL, TR, BL, BR, LT, RT = b"\xb0", b"\xae", b"\xad", b"\xbd", b"\xab", b"\xb3"
+        SHADE = b"\xa6"                             # CBM-+ checkerboard
+        P = ascii_to_petscii
+
+        def edge(l: bytes, r: bytes) -> bytes:
+            return RED + l + H * W + r
+
+        def row(parts, center=False) -> bytes:
+            """parts: (color, text) or (color, bytes, visible_width) tuples."""
+            body, vis = b"", 0
+            for part in parts:
+                if isinstance(part[1], bytes):
+                    body += part[0] + part[1]; vis += part[2]
+                else:
+                    body += part[0] + P(part[1]); vis += len(part[1])
+            pad = W - vis
+            left = pad // 2 if center else 0
+            return RED + V + b" " * left + body + b" " * (pad - left) + RED + V
+
+        shade_l = (RED, RVS + b" " + OFF + SHADE, 2)
+        shade_r = (RED, SHADE + RVS + b" " + OFF, 2)
+        title = [(YEL, "Reign"), (WHT, " of "), (RED, "Fire"), (WHT, " BBS Group")]
+        lines = [
+            edge(TL, TR),
+            row([shade_l] + [(WHT, " " * 5)] + title + [(WHT, " " * 5)] + [shade_r]),
+            row([(WHT, "www.rofbbs.com")], center=True),
+            edge(LT, RT),
+            row([(YEL, " Press a "), (WHT, "hotkey"), (YEL, " to connect")]),
+            edge(LT, RT),
+            row([(YEL, " KEY  BBS SYSTEM NAME")]),
+            edge(LT, RT),
+        ]
         for item in self.cfg.bbs_list:
-            buf += ORANGE + ln(f" [{item.hotkey}] {item.name.upper()}")
-        buf += ln("")
-        buf += RED + ln(" [Q] QUIT")
-        buf += RED + ln("-" * W)
-        buf += WHITE + ascii_to_petscii(" YOUR CHOICE? ")
-        await self.send_raw(bytes(buf))
+            lines.append(row([(LRED, " ["), (WHT, item.hotkey), (LRED, "] " + item.name[:W - 6])]))
+        keys = "1-%s" % self.cfg.bbs_list[-1].hotkey if self.cfg.bbs_list else "1"
+        lines += [
+            edge(LT, RT),
+            row([(RED, "["), (WHT, keys), (RED, "] Connect     ["), (WHT, "Q"), (RED, "] Quit")], center=True),
+            edge(LT, RT),
+            row([(YEL, "Dial-Up: "), (WHT, "(423) 541-8271")], center=True),
+            row([(YEL, "SSH: "), (WHT, "call@call.rofbbs.com")], center=True),
+            edge(BL, BR),
+            b"",
+            WHT + P(" Your choice? "),
+        ]
+        # Full speed, in one piece (sysop: the line-by-line pacing looked like a pause after
+        # every line). If a slow WiFi modem ever drops characters here, pace it again.
+        await self.send_raw(bytes([PET_TEXT_MODE, PET_CLEAR]) + b"\r".join(lines))
 
     async def render_full_screen(self, force_lightbar: bool = False) -> None:
         """Render the menu for the detected terminal: a color PETSCII 40-col screen for
@@ -1914,7 +1999,7 @@ class TelnetSession:
             cfg_dir = os.path.dirname(os.path.abspath(self.cfg_path))
             if await GLOBAL_SECURITY.register_bounce(self.client_ip, self.cfg, cfg_dir):
                 logging.warning(
-                    "[BOUNCE GATE] Banned login-bouncing scanner from %s "
+                    "[BOUNCE GATE] " + ("Banned" if self.cfg.auto_ban else "Saw") + " login-bouncing scanner from %s "
                     "(%d bounces in <%ds; last %.0fs on %s)",
                     self.client_ip, self.cfg.bounce_limit, self.cfg.bounce_window, board_dur, entry.name,
                 )
@@ -1947,6 +2032,25 @@ class TelnetSession:
             await self.send_raw(b"\x93")                       # PETSCII clear
         else:
             await self.send_raw(b"\x1b[0m\x1b[2J\x1b[1;1H")    # ANSI clear+home
+        if self.term == "PETSCII":
+            # Commodore callers (CCGMS etc.): the same boxed CAPTCHA as everyone else, with
+            # every color code stripped (sysop's call). Color returns after it is passed.
+            bp = " " * 4
+            lines = [
+                # never an EMPTY first line: a RETURN straight after the clear drew the
+                # first display wrong on CCGMS while the retry (text here) drew right
+                (" " * 11 + "WRONG - Try again!") if attempt else " " * 39,   # 39: a 40th wraps on a C64
+                bp + ".------------------------------.",
+                bp + ": Reign of Fire BBS's  CAPTCHA :",
+                bp + ":------------------------------'",
+                bp + "`----------------------> " + code,
+                bp + " Enter those characters: ",
+            ]
+            for k, l in enumerate(lines):
+                chunk = ascii_to_petscii(l) + (b"\r" if k < len(lines) - 1 else b"")
+                await self.send_raw(chunk)
+                await asyncio.sleep(len(chunk) / 110)
+            return
         W = 40
 
         def cen(colored: str) -> str:
@@ -2079,7 +2183,24 @@ class TelnetSession:
         attempts = max(1, self.cfg.botcheck_attempts)
         for attempt in range(attempts):
             code = "".join(random.choice(alphabet) for _ in range(n))
-            await self._render_botcheck(code, attempt, attempts)
+            if attempt == 0:
+                # Sysop's sequence: "Connecting...", then a clear screen, then the CAPTCHA.
+                # The pause also lets a slow modem link settle -- the first drawing came out
+                # broken on CCGMS over a WiFi modem while the redraw was always right.
+                if self.term == "PETSCII":
+                    # Sysop's sequence: Connecting..., pause, several space+RETURN, then the
+                    # clear and the CAPTCHA (the bytes right after the probe get garbled on
+                    # CCGMS over a WiFi modem; these are the disposable ones).
+                    await self.send_raw(b"\r" + ascii_to_petscii("Connecting..."))
+                    await asyncio.sleep(2.0)
+                    for _ in range(5):
+                        await self.send_raw(b" \r")
+                        await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.5)
+                else:
+                    await self.send_raw(b"\r\nConnecting...")
+                    await asyncio.sleep(2.0)
+            await self._render_botcheck(code, attempt, attempts)   # it clears the screen first
             answer = await self.prompt_line("", max_len=n + 4, timeout=self.cfg.botcheck_timeout, upper=True)
             if answer is None:
                 break                                  # timeout / ESC / disconnect
@@ -2159,10 +2280,30 @@ class TelnetSession:
         if looks_bad:
             await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
             logging.warning(
-                "[TERMINAL GATE] Banned non-terminal probe from %s: %r",
-                self.client_ip, bytes(clean[:32]),
+                "[TERMINAL GATE] %s non-terminal probe from %s: %r",
+                "Banned" if self.cfg.auto_ban else "Dropped", self.client_ip, bytes(clean[:32]),
             )
             return True
+        return False
+
+    async def _probe_ansi(self, wait: float = 1.5) -> bool:
+        """Send ESC[6n (report cursor position) and wait up to `wait` seconds for an
+        ESC[row;colR reply. Any ANSI terminal answers automatically; CCGMS and other
+        PETSCII terminals ignore it (they may show "[6n" briefly; the CAPTCHA's PETSCII
+        clear wipes it). Bytes that are not the reply (a stray keypress) are discarded."""
+        await self.send_raw(b"\x1b[6n")
+        buf = b""
+        loop = asyncio.get_running_loop(); end = loop.time() + wait
+        while (left := end - loop.time()) > 0:
+            try:
+                raw = await asyncio.wait_for(self.reader.read(64), timeout=left)
+            except asyncio.TimeoutError:
+                break
+            if not raw:
+                break
+            buf += self._strip_telnet_iac(raw)
+            if re.search(rb"\x1b\[\d+;\d+R", buf):
+                return True
         return False
 
     async def _choose_terminal(self, default: str) -> str:
@@ -2201,6 +2342,20 @@ class TelnetSession:
                 auto = "ANSI"
             else:
                 auto = classify_term(ttype, self.cfg.default_term)
+                t = (ttype or "").upper()
+                if (not self.is_inbound_ssh and not naws
+                        and not any(h in t for h in _PETSCII_TTYPE_HINTS)):
+                    # No width reported: ask the terminal itself. A TTYPE alone is not
+                    # trusted -- a WiFi modem answers telnet negotiation as "VT100" on behalf
+                    # of CCGMS. ANSI terminals answer a cursor-position query at once (no
+                    # delay for them); PETSCII terminals stay silent.
+                    auto = "ANSI" if await self._probe_ansi() else "PETSCII"
+                    if auto == "PETSCII":
+                        # Whatever follows the probe gets garbled or swallowed on CCGMS over a
+                        # WiFi modem (first the first CAPTCHA drawing, then "Connecting..." and
+                        # the top line). Feed it two disposable blank lines, paced, and pause.
+                        await asyncio.sleep(0.5)   # padding now follows "Connecting..." in _botcheck
+                    logging.info("Caller %s:%s ANSI probe -> %s", self.client_ip, self.client_port, auto)
             if self.cfg.terminal_prompt and not self.is_inbound_ssh:
                 self.term = await self._choose_terminal(auto)
             else:
@@ -2395,6 +2550,8 @@ async def run_gateway_server(
             try:
                 if reason == "DENYLIST":
                     writer.write(b"\r\n\x1b[0;1;31;40mAccess Denied: Your IP address is blocked by the gateway firewall.\x1b[0m\r\n")
+                elif reason == "RATE_LIMIT":   # AUTO_BAN = FALSE: refused, not banned
+                    writer.write(b"\r\n\x1b[0;1;31;40mToo many connections in a short time. Please wait a minute and call again.\x1b[0m\r\n")
                 elif reason.startswith("BANNED") or reason.startswith("RATE_LIMIT"):
                     writer.write(b"\r\n\x1b[0;1;31;40mAccess Denied: Rate limit exceeded. Your IP has been temporarily banned.\x1b[0m\r\n")
                 elif reason == "DUPEIP":
