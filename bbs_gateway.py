@@ -898,6 +898,36 @@ class TelnetSession:
         parsed = mystic_pipe_to_ansi(text)
         await self.send_raw(parsed.encode("cp437", errors="replace"))
 
+    @staticmethod
+    def _iac_complete_len(data: bytes) -> int:
+        """Length of the leading part of `data` that holds only COMPLETE telnet
+        sequences. Anything after it is a sequence still being received (a lone IAC,
+        IAC + verb with no option, or an SB with no IAC SE yet) and must be held."""
+        i, n = 0, len(data)
+        while i < n:
+            if data[i] != IAC:
+                i += 1
+                continue
+            if i + 1 >= n:
+                return i
+            cmd = data[i + 1]
+            if cmd in (WILL, WONT, DO, DONT):
+                if i + 2 >= n:
+                    return i
+                i += 3
+            elif cmd == SB:
+                j = i + 2
+                while True:
+                    if j + 1 >= n:
+                        return i                     # no IAC SE yet
+                    if data[j] == IAC and data[j + 1] == SE:
+                        i = j + 2
+                        break
+                    j += 2 if (data[j] == IAC and data[j + 1] == IAC) else 1
+            else:
+                i += 2
+        return n
+
     def _parse_iac_stream(self, data: bytes):
         """Parse a chunk of caller input during negotiation. Returns
         (non_iac_payload, [(verb,opt),...], ttype_or_None, naws_width_or_None). Handles the
@@ -973,6 +1003,7 @@ class TelnetSession:
         naws = None
         asked = False
         idle = 0
+        pending = b""   # an incomplete IAC sequence awaiting the rest of its bytes
         # End negotiation after ~0.5s of silence (silent = non-negotiating Commodore term).
         while idle < 5:
             try:
@@ -983,6 +1014,17 @@ class TelnetSession:
             if not chunk:
                 break
             idle = 0
+            # 2026-12-09: carry an UNFINISHED telnet sequence over to the next chunk.
+            # Parsing each chunk alone turned a TTYPE reply split across two TCP writes
+            # (which the fTelnet web proxy does) into "typed" bytes, and the terminal
+            # gate banned the proxy -- locking out every web caller at once.
+            pending += chunk
+            cut = self._iac_complete_len(pending)
+            chunk, pending = pending[:cut], pending[cut:]
+            if len(pending) > 512:           # an SB that never ends is not a terminal:
+                chunk, pending = chunk + pending, b""   # let the gate see it
+            if not chunk:
+                continue
             payload, events, sub_ttype, sub_naws = self._parse_iac_stream(chunk)
             if events or sub_ttype or sub_naws:
                 # Caller answers telnet negotiation => its 0xFF data bytes arrive
