@@ -448,6 +448,10 @@ class GatewayConfig:
     hotkey_prompt: bool = True     # ANSI_HOTKEY mode: append RoFGate's own hotkey prompt below the .ans
     public_host: str = ""  # public name shown to callers in place of real internal host:port
     terminal_prompt: bool = True  # ask the caller ANSI vs Commodore (auto-detect can't tell)
+    botcheck_style: str = "CODE"  # CODE = type a random code; BACKSPACE = press Backspace/DEL
+                                  # twice - the key also IDENTIFIES the terminal (PETSCII
+                                  # INST/DEL=$14 vs ANSI BS/DEL=$08/$7F), fixing the
+                                  # RGTerm-reports-ANSI-BBS ambiguity documented above
     menu_start_x: int = 3
     menu_start_y: int = 7
     menu_width: int = 75
@@ -736,6 +740,8 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                 cfg.public_host = val
             elif key == "TERMINAL_PROMPT":
                 cfg.terminal_prompt = parse_bool(val)
+            elif key == "BOTCHECK_STYLE":
+                cfg.botcheck_style = val.strip().upper()
             elif key == "MENU_START_X":
                 cfg.menu_start_x = max(1, int(val))
             elif key == "MENU_START_Y":
@@ -964,6 +970,10 @@ class TelnetSession:
                 break
             idle = 0
             payload, events, sub_ttype, sub_naws = self._parse_iac_stream(chunk)
+            if events or sub_ttype or sub_naws:
+                # Caller answers telnet negotiation => its 0xFF data bytes arrive
+                # IAC-escaped (RFC 856) and board 0xFF bytes must be escaped back.
+                self.caller_is_telnet = True
             early += payload
             for verb, opt in events:
                 if verb == WILL and opt == OPT_TTYPE and not asked:
@@ -1054,14 +1064,25 @@ class TelnetSession:
                     return "PGDN"
 
             ch = clean[0]
+            # Terminal-flavor evidence from the raw keystrokes (applied when the
+            # captcha is passed): PETSCII INST/DEL ($14) and shifted PETSCII
+            # letters ($C1-$DA) only ever come from Commodore terminals; BS/DEL
+            # ($08/$7F) and lowercase ASCII only from PC/ANSI terminals.
+            for _b in clean:
+                if _b == 0x14 or 0xC1 <= _b <= 0xDA:
+                    self.term_evidence_pet = getattr(self, "term_evidence_pet", 0) + 1
+                elif _b in (0x08, 0x7F) or 0x61 <= _b <= 0x7A:
+                    self.term_evidence_ansi = getattr(self, "term_evidence_ansi", 0) + 1
             if ch in (13, 10):
                 return "ENTER"
-            if ch in (8, 127):
+            if ch in (8, 0x14, 127):          # $14 = PETSCII INST/DEL
                 return "BACKSPACE"
             if ch == 27:
                 return "ESC"
             if 32 <= ch <= 126:
                 return chr(ch)
+            if 0xC1 <= ch <= 0xDA:            # shifted PETSCII letter -> A-Z
+                return chr(ch - 0x80)
 
     async def prompt_line(self, prompt_text: str, default: str = "", mask: bool = False, max_len: int = 32, timeout: float = 60, upper: bool = False) -> Optional[str]:
         """Interactive single-line input prompt (SSH username/password, botcheck answer, ...).
@@ -1452,7 +1473,8 @@ class TelnetSession:
                 pass
 
     async def _bridge_streams(self, remote_reader, remote_writer, strip_iac: bool = False,
-                              transform_out=None, transform_in=None) -> None:
+                              transform_out=None, transform_in=None,
+                              escape_iac: bool = False) -> None:
         """Bidirectionally pipe bytes between caller and downstream BBS.
         transform_out(board->caller) and transform_in(caller->board) optionally rewrite the
         stream (e.g. live PETSCII<->ANSI transcoding for a mismatched caller/board charset)."""
@@ -1478,6 +1500,8 @@ class TelnetSession:
                     if not data:
                         break
                     out = transform_out(data) if transform_out else data
+                    if escape_iac and out:
+                        out = out.replace(b"\xff", b"\xff\xff")   # RFC 856 toward the caller
                     if out:
                         self.writer.write(out)
                         await self.writer.drain()
@@ -1724,7 +1748,7 @@ class TelnetSession:
             return
         if self.term == "PETSCII":
             await self.send_raw(
-                bytes([PET_CLEAR]) + ascii_to_petscii(f"CONNECTING TO {entry.name.upper()}...\r")
+                bytes([PET_CLEAR]) + ascii_to_petscii(f"CONNECTING TO\r{entry.name.upper()}...\r")
             )
         else:
             disp_host = self.cfg.public_host or entry.name
@@ -1752,9 +1776,17 @@ class TelnetSession:
             )
         except Exception as exc:
             logging.warning("Connect to %s (%s:%d) failed: %s", entry.name, clean_host, entry.port, exc)
+            # Mirrors the boards' tcpser busy.txt screens: all three boards, port 23
+            # only (the gateway is the single front door). Every line <= 40 columns.
             await self.send_ansi(
-                f"\r\n|12[!] {entry.name} is not answering right now.\r\n"
-                f"|07Press any key to return to the Gateway menu..."
+                f"\r\n|12sorry, {entry.name}\r\n"
+                f"is not answering right now.\r\n\r\n"
+                f"|14please try one of these boards:\r\n"
+                f"|07 rof i   - c-net amiga\r\n"
+                f" rof ii  - c-net 64\r\n"
+                f" rof iii - c-net 128\r\n\r\n"
+                f"|14telnet - call.rofbbs.com:23\r\n\r\n"
+                f"|07press any key for the gateway menu..."
             )
             await self.read_key(timeout=30)
             return
@@ -1806,8 +1838,15 @@ class TelnetSession:
                 transform_out, transform_in, apc_switched = await self._c128_choice_handshake(
                     remote_reader, remote_writer)
                 restore_screenmode = apc_switched
+        # LOCAL boards are raw TCP (tcpser/ip232): a telnet caller's 0xFF data arrives
+        # IAC-escaped and MUST be decoded toward the board, and board 0xFF bytes must be
+        # re-escaped toward the caller -- otherwise binary transfers corrupt at every $FF
+        # (upload dies at the file's first $FF-bearing block; downloads mirror it).
+        # Raw (non-telnet) callers and EXTERNAL telnet boards keep verbatim passthrough.
+        tn = (entry.scope == "LOCAL" and not self.is_inbound_ssh
+              and getattr(self, "caller_is_telnet", False))
         board_t0 = time.monotonic()
-        await self._bridge_streams(remote_reader, remote_writer, strip_iac=False,
+        await self._bridge_streams(remote_reader, remote_writer, strip_iac=tn, escape_iac=tn,
                                    transform_out=transform_out, transform_in=transform_in)
         board_dur = time.monotonic() - board_t0
 
@@ -1927,11 +1966,86 @@ class TelnetSession:
         ]
         await self.send_ansi("\r\n".join(lines))
 
+    async def _botcheck_backspace(self) -> bool:
+        """ROF CAPTCHA (BOTCHECK_STYLE=BACKSPACE): the caller presses Backspace/DEL twice.
+        One key proves a human AND identifies the terminal: a Commodore term sends PETSCII
+        INST/DEL ($14), a PC/ANSI term sends BS ($08) or DEL ($7F). This corrects the
+        TTYPE ambiguity (RGTerm in PETSCII mode reports "ANSI-BBS") before any themed
+        screen is drawn, so the menu that follows is always the right flavor.
+        The challenge screen itself is deliberately PLAIN dual-safe ASCII (lowercase, no
+        ESC, no PETSCII controls): until the first press the flavor cannot be trusted."""
+        if self.cfg.botcheck_exempt_allowlist and self._is_allowlisted():
+            return True
+        challenge = (
+            "\r\n\r\n"
+            "  reign of fire bbs group\r\n"
+            "  rofbbs.com\r\n"
+            "\r\n"
+            "  rof captcha:\r\n"
+            "  press backspace (inst/del) twice\r\n"
+            "  to enter the gateway...\r\n"
+        )
+        await self.send_raw(challenge.encode("ascii"))
+        presses = 0
+        # Credit backspace presses the terminal gate already captured.
+        for b in getattr(self, "_early_gate_keys", b""):
+            if b in (0x14, 0x08, 0x7F) and presses < 2:
+                self.term = "PETSCII" if b == 0x14 else "ANSI"
+                presses += 1
+        deadline = asyncio.get_event_loop().time() + max(10, self.cfg.botcheck_timeout)
+        if presses >= 2:
+            logging.info("[BOTCHECK] Passed challenge from %s (backspace-early, term=%s)",
+                         self.client_ip, self.term)
+            await self._botcheck_welcome()
+            await asyncio.sleep(3)
+            return True
+        while presses < 2:
+            left = deadline - asyncio.get_event_loop().time()
+            if left <= 0:
+                break
+            try:
+                raw = await asyncio.wait_for(self.reader.read(64), timeout=left)
+            except asyncio.TimeoutError:
+                break
+            if not raw:
+                break
+            clean = raw if self.is_inbound_ssh else self._strip_telnet_iac(raw)
+            for b in clean:
+                if b in (0x14, 0x08, 0x7F):
+                    kt = "PETSCII" if b == 0x14 else "ANSI"
+                    if presses == 0 and kt != self.term:
+                        logging.info(
+                            "[BOTCHECK] %s keypress corrects terminal %s -> %s",
+                            self.client_ip, self.term, kt)
+                    self.term = kt
+                    presses += 1
+                    if presses >= 2:
+                        break
+        if presses >= 2:
+            logging.info("[BOTCHECK] Passed challenge from %s (backspace, term=%s)",
+                         self.client_ip, self.term)
+            await self._botcheck_welcome()
+            await asyncio.sleep(3)
+            return True
+        logging.warning("[BOTCHECK] Failed challenge from %s (backspace)", self.client_ip)
+        if not self._is_allowlisted():     # a sysop/LAN test timeout must never lock the sysop out
+            try:
+                await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
+            except Exception:
+                pass
+        try:
+            await self.send_raw(b"\r\nverification failed. disconnecting.\r\n")
+        except Exception:
+            pass
+        return False
+
     async def _botcheck(self) -> bool:
         """Human CAPTCHA shown BEFORE the menu: the caller must type a short random code.
         Stops menu-scraping bots that pass the terminal gate but never interact. Allowlisted
         IPs (sysop/LAN) are exempt. On failure the caller is dropped and ban-logged so the
         `rofgate` fail2ban jail escalates it to a firewall ban."""
+        if self.cfg.botcheck_style == "BACKSPACE":
+            return await self._botcheck_backspace()
         if self.cfg.botcheck_exempt_allowlist and self._is_allowlisted():
             return True
         alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O/1/I/L ambiguity
@@ -1944,15 +2058,24 @@ class TelnetSession:
             if answer is None:
                 break                                  # timeout / ESC / disconnect
             if answer.strip().upper() == code:
+                pet = getattr(self, "term_evidence_pet", 0)
+                ansi = getattr(self, "term_evidence_ansi", 0)
+                verdict = "PETSCII" if pet > ansi else "ANSI" if ansi > pet else None
+                if verdict and verdict != self.term:
+                    logging.info(
+                        "[BOTCHECK] typing evidence corrects terminal %s -> %s (pet=%d ansi=%d)",
+                        self.term, verdict, pet, ansi)
+                    self.term = verdict
                 logging.info("[BOTCHECK] Passed challenge from %s", self.client_ip)
                 await self._botcheck_welcome()
                 await asyncio.sleep(3)              # old sys.botcheck \w3 pause before the menu
                 return True
         logging.warning("[BOTCHECK] Failed challenge from %s", self.client_ip)
-        try:
-            await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
-        except Exception:
-            pass
+        if not self._is_allowlisted():     # a sysop/LAN test timeout must never lock the sysop out
+            try:
+                await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
+            except Exception:
+                pass
         try:
             await self.send_ansi("\r\n|12Verification failed. Disconnecting.|07\r\n")
         except Exception:
@@ -1991,6 +2114,13 @@ class TelnetSession:
         stripped = clean.strip(b"\r\n\x00 ")
         if not stripped:
             return False                      # bare CR/LF/space from a terminal -> allow
+        # BACKSPACE-style captcha: early Backspace/DEL/INST-DEL presses are an eager
+        # human answering the captcha, never a probe. Stash them so the captcha can
+        # credit the presses (and learn the terminal flavor from them).
+        if (self.cfg.botcheck and self.cfg.botcheck_style == "BACKSPACE"
+                and all(b in (0x14, 0x08, 0x7f) for b in stripped)):
+            self._early_gate_keys = bytes(stripped)
+            return False
         up = stripped.upper()
         looks_bad = (
             any(up.startswith(sig) for sig in self._PROBE_SIGNATURES)
@@ -2072,7 +2202,7 @@ class TelnetSession:
 
                 if upper_key in ("Q", "ESC"):
                     await self.send_ansi(
-                        f"|CL|14Thank you for visiting {self.cfg.gateway_title}! Disconnecting...|07\r\n"
+                        f"|CL|14Thank you for visiting\r\n{self.cfg.gateway_title}!\r\nDisconnecting...|07\r\n"
                     )
                     break
 
