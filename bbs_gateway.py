@@ -1157,14 +1157,15 @@ class TelnetSession:
             if k == "BACKSPACE":
                 if buf:
                     buf.pop()
-                    await self.send_raw(b"\x08 \x08")
+                    await self.send_raw(b"\x14" if self.term == "PETSCII" else b"\x08 \x08")
                 continue
             if len(k) == 1 and len(buf) < max_len:
                 if upper:
                     k = k.upper()
                 buf.append(k)
                 echo_ch = "*" if mask else k
-                await self.send_raw(echo_ch.encode("cp437"))
+                await self.send_raw(ascii_to_petscii(echo_ch) if self.term == "PETSCII"
+                                    else echo_ch.encode("cp437"))
 
     def _resolve_ansi_path(self) -> str:
         if os.path.isabs(self.cfg.ansi_file):
@@ -1291,32 +1292,63 @@ class TelnetSession:
         )
 
     async def render_petscii_menu(self) -> None:
-        """Render a 40-column PETSCII menu with Commodore color for C64/C128 callers.
-        Letters are translated to PETSCII (case-correct) and colored with CBM control
-        codes; the screen opens in text charset ($0E) + clear ($93), lines end in CR."""
-        # 39 (not 40): a line exactly 40 chars wide auto-wraps on a 40-column Commodore
-        # screen, and the following CR then adds a blank line. Keeping lines <=39 avoids that.
-        W = 39
-        # Reign of Fire flame palette (CBM color control bytes)
-        RED = b"\x1c"; ORANGE = b"\x81"; YELLOW = b"\x9e"; WHITE = b"\x05"
-        def ln(s: str) -> bytes:
-            return ascii_to_petscii(s[:W]) + b"\r"
-        buf = bytearray([PET_TEXT_MODE, PET_CLEAR])
-        bar = "=" * W
-        buf += RED + ln(bar)
-        buf += WHITE + ln(self.cfg.gateway_title.upper().center(W).rstrip())
-        buf += YELLOW + ln("www.rofbbs.com".center(W).rstrip())
-        buf += RED + ln(bar)
-        buf += ln("")
-        buf += YELLOW + ln(" SELECT A BOARD:")
-        buf += ln("")
+        """40-column PETSCII version of the ANSI gateway menu (gateway.ans + lightbar):
+        red single-line frame (PETSCII has no double lines), shaded title and footer ends,
+        the same yellow/white/red "Reign of Fire" title, KEY header, light-red board rows
+        with white hotkeys, key help, dial-up + SSH footer. All box characters are from
+        the Commodore-key graphics set, present in both charsets. Sent at full speed."""
+        W = 37                                     # inside the frame; frame = 39 columns
+        RED, LRED, YEL, WHT = b"\x1c", b"\x96", b"\x9e", b"\x05"
+        RVS, OFF = b"\x12", b"\x92"
+        H, V = b"\xc0", b"\xdd"
+        TL, TR, BL, BR, LT, RT = b"\xb0", b"\xae", b"\xad", b"\xbd", b"\xab", b"\xb3"
+        SHADE = b"\xa6"                             # CBM-+ checkerboard
+        P = ascii_to_petscii
+
+        def edge(l: bytes, r: bytes) -> bytes:
+            return RED + l + H * W + r
+
+        def row(parts, center=False) -> bytes:
+            """parts: (color, text) or (color, bytes, visible_width) tuples."""
+            body, vis = b"", 0
+            for part in parts:
+                if isinstance(part[1], bytes):
+                    body += part[0] + part[1]; vis += part[2]
+                else:
+                    body += part[0] + P(part[1]); vis += len(part[1])
+            pad = W - vis
+            left = pad // 2 if center else 0
+            return RED + V + b" " * left + body + b" " * (pad - left) + RED + V
+
+        shade_l = (RED, RVS + b" " + OFF + SHADE, 2)
+        shade_r = (RED, SHADE + RVS + b" " + OFF, 2)
+        title = [(YEL, "Reign"), (WHT, " of "), (RED, "Fire"), (WHT, " BBS Group")]
+        lines = [
+            edge(TL, TR),
+            row([shade_l] + [(WHT, " " * 5)] + title + [(WHT, " " * 5)] + [shade_r]),
+            row([(WHT, "www.rofbbs.com")], center=True),
+            edge(LT, RT),
+            row([(YEL, " Press a "), (WHT, "hotkey"), (YEL, " to connect")]),
+            edge(LT, RT),
+            row([(YEL, " KEY  BBS SYSTEM NAME")]),
+            edge(LT, RT),
+        ]
         for item in self.cfg.bbs_list:
-            buf += ORANGE + ln(f" [{item.hotkey}] {item.name.upper()}")
-        buf += ln("")
-        buf += RED + ln(" [Q] QUIT")
-        buf += RED + ln("-" * W)
-        buf += WHITE + ascii_to_petscii(" YOUR CHOICE? ")
-        await self.send_raw(bytes(buf))
+            lines.append(row([(LRED, " ["), (WHT, item.hotkey), (LRED, "] " + item.name[:W - 6])]))
+        keys = "1-%s" % self.cfg.bbs_list[-1].hotkey if self.cfg.bbs_list else "1"
+        lines += [
+            edge(LT, RT),
+            row([(RED, "["), (WHT, keys), (RED, "] Connect     ["), (WHT, "Q"), (RED, "] Quit")], center=True),
+            edge(LT, RT),
+            row([(YEL, "Dial-Up: "), (WHT, "(423) 541-8271")], center=True),
+            row([(YEL, "SSH: "), (WHT, "call@call.rofbbs.com")], center=True),
+            edge(BL, BR),
+            b"",
+            WHT + P(" Your choice? "),
+        ]
+        # Full speed, in one piece (sysop: the line-by-line pacing looked like a pause after
+        # every line). If a slow WiFi modem ever drops characters here, pace it again.
+        await self.send_raw(bytes([PET_TEXT_MODE, PET_CLEAR]) + b"\r".join(lines))
 
     async def render_full_screen(self, force_lightbar: bool = False) -> None:
         """Render the menu for the detected terminal: a color PETSCII 40-col screen for
@@ -2000,6 +2032,25 @@ class TelnetSession:
             await self.send_raw(b"\x93")                       # PETSCII clear
         else:
             await self.send_raw(b"\x1b[0m\x1b[2J\x1b[1;1H")    # ANSI clear+home
+        if self.term == "PETSCII":
+            # Commodore callers (CCGMS etc.): the same boxed CAPTCHA as everyone else, with
+            # every color code stripped (sysop's call). Color returns after it is passed.
+            bp = " " * 4
+            lines = [
+                # never an EMPTY first line: a RETURN straight after the clear drew the
+                # first display wrong on CCGMS while the retry (text here) drew right
+                (" " * 11 + "WRONG - Try again!") if attempt else " " * 39,   # 39: a 40th wraps on a C64
+                bp + ".------------------------------.",
+                bp + ": Reign of Fire BBS's  CAPTCHA :",
+                bp + ":------------------------------'",
+                bp + "`----------------------> " + code,
+                bp + " Enter those characters: ",
+            ]
+            for k, l in enumerate(lines):
+                chunk = ascii_to_petscii(l) + (b"\r" if k < len(lines) - 1 else b"")
+                await self.send_raw(chunk)
+                await asyncio.sleep(len(chunk) / 110)
+            return
         W = 40
 
         def cen(colored: str) -> str:
@@ -2132,7 +2183,24 @@ class TelnetSession:
         attempts = max(1, self.cfg.botcheck_attempts)
         for attempt in range(attempts):
             code = "".join(random.choice(alphabet) for _ in range(n))
-            await self._render_botcheck(code, attempt, attempts)
+            if attempt == 0:
+                # Sysop's sequence: "Connecting...", then a clear screen, then the CAPTCHA.
+                # The pause also lets a slow modem link settle -- the first drawing came out
+                # broken on CCGMS over a WiFi modem while the redraw was always right.
+                if self.term == "PETSCII":
+                    # Sysop's sequence: Connecting..., pause, several space+RETURN, then the
+                    # clear and the CAPTCHA (the bytes right after the probe get garbled on
+                    # CCGMS over a WiFi modem; these are the disposable ones).
+                    await self.send_raw(b"\r" + ascii_to_petscii("Connecting..."))
+                    await asyncio.sleep(2.0)
+                    for _ in range(5):
+                        await self.send_raw(b" \r")
+                        await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.5)
+                else:
+                    await self.send_raw(b"\r\nConnecting...")
+                    await asyncio.sleep(2.0)
+            await self._render_botcheck(code, attempt, attempts)   # it clears the screen first
             answer = await self.prompt_line("", max_len=n + 4, timeout=self.cfg.botcheck_timeout, upper=True)
             if answer is None:
                 break                                  # timeout / ESC / disconnect
