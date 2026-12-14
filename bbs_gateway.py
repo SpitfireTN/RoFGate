@@ -459,6 +459,7 @@ class GatewayConfig:
     idle_timeout: int = 180
     connect_timeout: int = 15
     return_after_disconnect: bool = True
+    petscii_screenmode: bool = True   # ANSI caller on a PETSCII board: switch terminal to native C64
     color_header: int = 15
     color_border: int = 11
     color_item_fg: int = 7
@@ -756,6 +757,8 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                 cfg.connect_timeout = max(3, int(val))
             elif key == "RETURN_AFTER_DISCONNECT":
                 cfg.return_after_disconnect = parse_bool(val)
+            elif key == "PETSCII_SCREENMODE":
+                cfg.petscii_screenmode = parse_bool(val)
             elif key == "COLOR_HEADER":
                 cfg.color_header = int(val)
             elif key == "COLOR_BORDER":
@@ -1456,6 +1459,12 @@ class TelnetSession:
         done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
             t.cancel()
+        # AWAIT the cancelled tasks: cancel() only schedules it, so the caller-reader was still
+        # parked on self.reader.read() when we returned, and the next read (the ScreenMode
+        # restore waiting for its ack) raised "another coroutine is already waiting for incoming
+        # data" -- reported as "no reply". Reproduced on Python 3.14.4.
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
         try:
             loop.remove_reader(master_fd)
@@ -1513,6 +1522,12 @@ class TelnetSession:
         done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
             t.cancel()
+        # AWAIT the cancelled tasks: cancel() only schedules it, so the caller-reader was still
+        # parked on self.reader.read() when we returned, and the next read (the ScreenMode
+        # restore waiting for its ack) raised "another coroutine is already waiting for incoming
+        # data" -- reported as "no reply". Reproduced on Python 3.14.4.
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _graphics_choice_handshake(self, rreader, rwriter) -> None:
         """Auto-answer a board that offers its own ANSI/PETSCII graphics selection (C-Net 128:
@@ -1652,19 +1667,28 @@ class TelnetSession:
         except Exception:
             return False
         buf = bytearray()
-        deadline = time.monotonic() + 1.5
+        t0 = time.monotonic()
+        deadline = t0 + 1.5
+        why = "timeout"
         while time.monotonic() < deadline:
             try:
                 chunk = await asyncio.wait_for(self.reader.read(256),
                                                timeout=max(0.05, deadline - time.monotonic()))
-            except (asyncio.TimeoutError, Exception):
+            except asyncio.TimeoutError:
+                break
+            except Exception as exc:
+                why = type(exc).__name__ + ": " + str(exc)[:80]
                 break
             if not chunk:
+                why = "EOF"
                 break
             buf += chunk
-            if b"SyncTERM:ScreenMode" in buf and (b"\x1b\\" in buf or b"\x9c" in buf):
+            # Case-insensitive: a terminal answering from PETSCII mode may case-swap letters.
+            low = bytes(buf).lower()
+            if b"syncterm:screenmode" in low and (b"\x1b\\" in buf or b"\x9c" in buf):
                 try:
-                    body = bytes(buf).split(b"SyncTERM:ScreenMode", 1)[1]
+                    i = low.index(b"syncterm:screenmode") + len(b"syncterm:screenmode")
+                    body = bytes(buf)[i:]
                     body = body.split(b"\x1b\\", 1)[0].split(b"\x9c", 1)[0]
                     fields = body.decode("ascii", "ignore").strip().strip(";").split(";")
                     ok = bool(fields) and fields[-1].strip() == "1"
@@ -1672,7 +1696,8 @@ class TelnetSession:
                     ok = True   # got a ScreenMode reply but couldn't parse -> treat as ack
                 logging.info("ScreenMode APC type=%s -> ack=%s", mode_type, ok)
                 return ok
-        logging.info("ScreenMode APC type=%s -> no reply (terminal lacks the APC)", mode_type)
+        logging.info("ScreenMode APC type=%s -> no reply after %.2fs (%s) got=%r",
+                     mode_type, time.monotonic() - t0, why, bytes(buf[:200]))
         return False
 
     async def _c128_choice_handshake(self, rreader, rwriter):
@@ -1813,7 +1838,8 @@ class TelnetSession:
                                                   forward=(self.term == "ANSI"))
             # Now switch an APC-capable ANSI terminal into native PETSCII so the board's post-$14
             # PETSCII output renders correctly (this resets the screen, then the board redraws):
-            if self.term == "ANSI" and await self._request_screenmode(30):
+            if (self.term == "ANSI" and self.cfg.petscii_screenmode
+                    and await self._request_screenmode(30)):
                 petscii_native = True          # terminal is now rendering native PETSCII C64
                 restore_screenmode = True       # ...put it back to ANSI when the board drops
             if not petscii_native:
