@@ -472,6 +472,11 @@ class GatewayConfig:
     rate_limit_connections: int = 5
     rate_limit_window: int = 60
     auto_ban_duration: int = 900
+    # 2026-12-09 (sysop): AUTO_BAN = FALSE turns off EVERY ban -- gate, CAPTCHA, bounce
+    # and rate-limit. The CAPTCHA, the probe drop and the connection limits still apply;
+    # a caller who fails simply has to try again. SECURITY_ENABLED is NOT the switch for
+    # this: turning that off also turns off the CAPTCHA.
+    auto_ban: bool = True
     denylist_file: str = "denylist.txt"
     allowlist_file: str = "allowlist.txt"
     mystic_data_path: str = ""
@@ -564,7 +569,9 @@ class SecurityManager:
             if self._match_ip_in_entries(ip_str, denylist_entries):
                 return False, "DENYLIST"
 
-            # 3. Active Auto-Ban check
+            # 3. Active Auto-Ban check (none at all when AUTO_BAN = FALSE)
+            if not cfg.auto_ban:
+                self.banned_ips.clear()
             if ip_str in self.banned_ips:
                 if now < self.banned_ips[ip_str]:
                     rem = int(self.banned_ips[ip_str] - now)
@@ -585,6 +592,8 @@ class SecurityManager:
             history.append(now)
             self.connection_history[ip_str] = history
             if len(history) > cfg.rate_limit_connections:
+                if not cfg.auto_ban:
+                    return False, "RATE_LIMIT"   # refuse this one; no ban
                 self.banned_ips[ip_str] = now + cfg.auto_ban_duration
                 return False, f"RATE_LIMIT:{cfg.auto_ban_duration}"
 
@@ -781,6 +790,8 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                 cfg.rate_limit_connections = max(1, int(val))
             elif key == "RATE_LIMIT_WINDOW":
                 cfg.rate_limit_window = max(5, int(val))
+            elif key == "AUTO_BAN":
+                cfg.auto_ban = parse_bool(val)
             elif key == "AUTO_BAN_DURATION":
                 cfg.auto_ban_duration = max(10, int(val))
             elif key == "DENYLIST_FILE":
@@ -1914,7 +1925,7 @@ class TelnetSession:
             cfg_dir = os.path.dirname(os.path.abspath(self.cfg_path))
             if await GLOBAL_SECURITY.register_bounce(self.client_ip, self.cfg, cfg_dir):
                 logging.warning(
-                    "[BOUNCE GATE] Banned login-bouncing scanner from %s "
+                    "[BOUNCE GATE] " + ("Banned" if self.cfg.auto_ban else "Saw") + " login-bouncing scanner from %s "
                     "(%d bounces in <%ds; last %.0fs on %s)",
                     self.client_ip, self.cfg.bounce_limit, self.cfg.bounce_window, board_dur, entry.name,
                 )
@@ -2156,8 +2167,8 @@ class TelnetSession:
         if looks_bad:
             await GLOBAL_SECURITY.add_runtime_ban(self.client_ip, self.cfg.auto_ban_duration)
             logging.warning(
-                "[TERMINAL GATE] Banned non-terminal probe from %s: %r",
-                self.client_ip, bytes(clean[:32]),
+                "[TERMINAL GATE] %s non-terminal probe from %s: %r",
+                "Banned" if self.cfg.auto_ban else "Dropped", self.client_ip, bytes(clean[:32]),
             )
             return True
         return False
@@ -2392,6 +2403,8 @@ async def run_gateway_server(
             try:
                 if reason == "DENYLIST":
                     writer.write(b"\r\n\x1b[0;1;31;40mAccess Denied: Your IP address is blocked by the gateway firewall.\x1b[0m\r\n")
+                elif reason == "RATE_LIMIT":   # AUTO_BAN = FALSE: refused, not banned
+                    writer.write(b"\r\n\x1b[0;1;31;40mToo many connections in a short time. Please wait a minute and call again.\x1b[0m\r\n")
                 elif reason.startswith("BANNED") or reason.startswith("RATE_LIMIT"):
                     writer.write(b"\r\n\x1b[0;1;31;40mAccess Denied: Rate limit exceeded. Your IP has been temporarily banned.\x1b[0m\r\n")
                 elif reason == "DUPEIP":
