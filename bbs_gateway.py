@@ -373,8 +373,14 @@ class C128Session:
         return data                       # native ANSI, or pre-selection ASCII, or Commodore caller
 
 
-def ansi_input_to_petscii(data: bytes) -> bytes:
-    """Translate an ANSI/SyncTERM caller's keystrokes to PETSCII for a C64 board."""
+def ansi_input_to_petscii(data: bytes, text_charset: bool = False) -> bytes:
+    """Translate an ANSI/SyncTERM caller's keystrokes to PETSCII for a C64 board.
+
+    Letter case: ASCII and PETSCII have swapped case. A real C64 sends an unshifted letter as
+    $41-$5A and a SHIFTED one as $C1-$DA; in the board's text (lower/upper) charset those draw
+    as lowercase and UPPERCASE. So a-z -> $41-$5A always, and A-Z -> $C1-$DA when the board is
+    in the text charset (text_charset=True). In the uppercase/graphics charset $C1-$DA are
+    graphics glyphs, so there both cases stay $41-$5A (the board shows uppercase either way)."""
     out = bytearray()
     i, n = 0, len(data)
     while i < n:
@@ -384,9 +390,22 @@ def ansi_input_to_petscii(data: bytes) -> bytes:
             i += 3; continue
         if b in (0x0A, 0x0D):    out.append(0x0D); i += 1; continue      # Enter
         if b in (0x08, 0x7F):    out.append(0x14); i += 1; continue      # Backspace -> PETSCII DEL
-        if 0x61 <= b <= 0x7A:    out.append(b - 0x20); i += 1; continue  # a-z -> uppercase letters
-        out.append(b); i += 1    # digits / punctuation / uppercase pass through
+        if 0x61 <= b <= 0x7A:    out.append(b - 0x20); i += 1; continue  # a-z -> $41-$5A
+        if text_charset and 0x41 <= b <= 0x5A:                                # A-Z -> shifted $C1-$DA
+            out.append(b + 0x80); i += 1; continue
+        out.append(b); i += 1    # digits / punctuation (and A-Z in the graphics charset) pass through
     return bytes(out)
+
+
+class AnsiToPetscii:
+    """Caller -> board keystroke transcoder that follows the board's charset. It shares the
+    PetsciiToAnsi instance that is decoding the board's output, because that object already
+    tracks the $0E (text) / $8E (graphics) charset switches the board sends."""
+    def __init__(self, pet: "PetsciiToAnsi"):
+        self._pet = pet
+
+    def feed(self, data: bytes) -> bytes:
+        return ansi_input_to_petscii(data, text_charset=(self._pet.mode == "lc"))
 
 
 @dataclass
@@ -1836,7 +1855,8 @@ class TelnetSession:
                 logging.info("C128 choice: Commodore + ScreenMode APC ack -> native PETSCII")
                 return None, None, True                  # raw native PETSCII, restore ANSI later
             logging.info("C128 choice: Commodore, terminal lacks APC -> PETSCII transcode")
-            return PetsciiToAnsi().feed, ansi_input_to_petscii, False
+            pet = PetsciiToAnsi()
+            return pet.feed, AnsiToPetscii(pet).feed, False
         # ESC/ANSI (or a native Commodore caller) -> raw passthrough
         return None, None, False
 
@@ -1928,8 +1948,9 @@ class TelnetSession:
                 petscii_native = True          # terminal is now rendering native PETSCII C64
                 restore_screenmode = True       # ...put it back to ANSI when the board drops
             if not petscii_native:
-                transform_out = PetsciiToAnsi().feed
-                transform_in = ansi_input_to_petscii
+                pet = PetsciiToAnsi()
+                transform_out = pet.feed
+                transform_in = AnsiToPetscii(pet).feed
         elif entry.charset == "AMIGA":
             # C-Net/5 Amiga board (board 1): dual-mode (ANSI 80 + PETSCII 40/80). A Commodore
             # (40-col) caller is driven into native PETSCII via the DELETE + width handshake;
