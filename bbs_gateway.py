@@ -377,6 +377,13 @@ class C128Session:
         return data                       # native ANSI, or pre-selection ASCII, or Commodore caller
 
 
+def ff_to_ansi_clear(data: bytes) -> bytes:
+    """C-Net 128 in ANSI mode clears the screen with a bare form feed ($0C), which many ANSI
+    terminals (RGTerm, and anything behind the SSH relay) ignore, so every screen just scrolls.
+    Send the universal ANSI clear + home instead. Single-byte match, so it is safe across reads."""
+    return data.replace(b"\x0c", b"\x1b[2J\x1b[H") if b"\x0c" in data else data
+
+
 def ansi_input_to_petscii(data: bytes, text_charset: bool = False) -> bytes:
     """Translate an ANSI/SyncTERM caller's keystrokes to PETSCII for a C64 board.
 
@@ -1861,8 +1868,8 @@ class TelnetSession:
             logging.info("C128 choice: Commodore, terminal lacks APC -> PETSCII transcode")
             pet = PetsciiToAnsi()
             return pet.feed, AnsiToPetscii(pet).feed, False
-        # ESC/ANSI (or a native Commodore caller) -> raw passthrough
-        return None, None, False
+        # ESC/ANSI selected -> native ANSI passthrough, except the board's form-feed clear
+        return ff_to_ansi_clear, None, False
 
     async def connect_to_bbs(self, entry: BBSEntry) -> None:
         """Route caller to either an SSH BBS or a Telnet BBS based on the entry's mode."""
