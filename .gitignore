@@ -14,3 +14,8 @@ __pycache__/
 *.bak
 *.bak-*
 *~
+
+# setup script output
+gateway.cfg.old
+rofgate.service
+myboard.ans
