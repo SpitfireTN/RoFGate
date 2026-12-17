@@ -20,3 +20,4 @@ gateway.cfg.old
 rofgate.service
 myboard.ans
 *.new
+rofgate.pid

@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rofgate_config as rc  # noqa: E402
+import rofgate_live as live  # noqa: E402
 
 KEY = secrets.token_urlsafe(24)
 IDLE_LIMIT = 3600                                  # close by itself after an hour unused
@@ -37,14 +38,36 @@ border:1px solid {a};border-radius:8px;padding:10px;margin:10px 0}} .wide{{grid-
 button{{font:inherit;font-weight:bold;padding:10px 20px;border:0;border-radius:6px;cursor:pointer;
 background:{a};color:#000;margin:14px 8px 0 0}} .quiet{{background:#444;color:#fff}}
 .msg{{border:2px solid {b};border-radius:8px;padding:10px 14px;margin:14px 0}}
+dialog{{background:{bg};color:#f4f4f4;border:3px solid {a};border-radius:12px;max-width:460px;padding:8px 22px 22px}}
+dialog::backdrop{{background:rgba(0,0,0,.7)}}
 </style><main><h1>RoFGate Dashboard</h1><div>{where}</div>{message}
-<form method="post" action="/save?key={key}">
+<form id="settings" method="post" action="/save?key={key}">
 <h2>Your BBS</h2>{fields}
 <label>Color theme</label><select name="THEME">{themes}</select>
 <label><input type="checkbox" name="BOTCHECK" {captcha}> Callers must pass the CAPTCHA</label>
 <h2>Boards</h2><div>Tick Remove and press Save to take a board off the menu. Fill the last
 block to add one.</div>{boards}
-<button>Save</button></form>
+<button>Save</button>
+<h2>Go Live</h2><div>When your settings and boards are right, put the gateway on the air.</div>
+<button type="button" onclick="ask()">Go Live</button></form>
+<dialog id="golive">
+<div id="question"><h2>Ready to go live?</h2><p><b>Are all your board ports forwarded to port {port}?</b></p>
+<button type="button" onclick="yes()">Yes</button>
+<button type="button" class="quiet" onclick="no()">No</button></div>
+<div id="howto" hidden><h2>Forward your ports first</h2>
+<p>In your router's port forwarding, send each of these outside ports to <b>{ip}</b>, port <b>{port}</b>:</p>
+<p><b>{forward}</b></p><p>That way every caller passes through RoFGate. When that is done, click
+<b>Go Live</b> again.</p><button type="button" class="quiet" onclick="shut()">Close</button></div>
+<div id="wait" hidden><h2>Going live...</h2><p>Your computer may ask for your password.</p></div>
+</dialog>
+<script>
+const box=document.getElementById("golive"), form=document.getElementById("settings");
+const part=id=>["question","howto","wait"].forEach(p=>document.getElementById(p).hidden=(p!==id));
+function ask(){{part("question"); box.showModal();}}
+function no(){{part("howto");}}
+function shut(){{box.close();}}
+function yes(){{part("wait"); form.action="/golive?key={key}"; form.submit();}}
+</script>
 <form method="post" action="/quit?key={key}"><button class="quiet">Close dashboard</button></form>
 <p>Menu, boards and theme apply to the next caller. A new port or a CAPTCHA change needs the
 gateway restarted.</p>
@@ -89,15 +112,18 @@ def page(message="", settings=None, boards=None):
     blocks += board_block("new", blank, is_new=True)
     on = settings.get("BOTCHECK", "TRUE").upper() in ("TRUE", "YES", "1", "ON")
     note = f'<div class="msg">{message}</div>' if message else ""
+    port = settings.get("LISTEN_PORT") or "23"
+    ports = sorted({str(x["port"]) for x in boards if str(x["port"]).isdigit()} | {port}, key=int)
     return PAGE.format(
+        port=esc(port), ip=esc(live.lan_ip()), forward=esc(", ".join(ports)),
         bg=bg, a=a, b=b, key=KEY, message=note, fields=fields, boards=blocks,
         where=esc(rc.TARGET) + ("" if exists else " (not created yet: fill this in and Save)"),
         themes="".join(f'<option{" selected" if t == theme else ""}>{t}</option>' for t in rc.THEMES),
         captcha="checked" if on else "")
 
 
-def apply(form):
-    """Turn the submitted form into a save. Returns the page to show."""
+def apply(form, go=False):
+    """Turn the submitted form into a save (and Go Live). Returns the page to show."""
     one = lambda name: form.get(name, [""])[0].strip()
     old_settings, old_boards = rc.read()
     exists = os.path.exists(rc.TARGET)
@@ -140,6 +166,12 @@ def apply(form):
     if not exists or len(boards) != len(old_boards):
         settings["MENU_ROWS"] = menu_rows
     rc.save(settings, boards)
+    if go:
+        worked, lines, port = live.go_live()
+        head = "&#10004; READY FOR CALLS" if worked else "Not live yet"
+        if worked:
+            lines.append(f"Callers reach you on port {port}. Test it from outside your network.")
+        return page(f"<h2>{head}</h2>" + "<br>".join(esc(x) for x in lines))
     return page("Saved." + (" The previous version is in gateway.cfg.old." if exists else
                             " Now start the gateway with the RoFGate Start icon."))
 
@@ -181,9 +213,9 @@ class Handler(BaseHTTPRequestHandler):
         length = min(int(self.headers.get("Content-Length") or 0), 100_000)
         form = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"),
                         keep_blank_values=True)
-        if path == "/save":
+        if path in ("/save", "/golive"):
             try:
-                self._send(apply(form))
+                self._send(apply(form, go=path == "/golive"))
             except OSError as exc:
                 self._send(page(esc(f"Could not save: {exc}")))
         elif path == "/quit":

@@ -18,7 +18,7 @@ echo "Installing RoFGate to $APP"
 mkdir -p "$APP"
 if [ "$APP" != "$SRC" ]; then
     for f in bbs_gateway.py petscii_tables.py rofgate_config.py rofgate_dashboard.py \
-             rofgate_start.py setup_rofgate.py gateway.cfg.example allowlist.txt.example \
+             rofgate_start.py setup_rofgate.py rofgate_live.py gateway.cfg.example allowlist.txt.example \
              denylist.txt.example LICENSE README.md rofgate.png; do
         cp "$SRC/$f" "$APP/"
     done

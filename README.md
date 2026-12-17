@@ -58,7 +58,8 @@ The installer puts two icons on your desktop:
 
 - **RoFGate Dashboard** opens a page in your web browser (only your own computer can reach it)
   to set up your BBS name, CAPTCHA name, boards and color theme (Fire, Ice or Mystic), and to
-  change them or remove boards later.
+  change them or remove boards later. **Go Live** at the bottom puts the gateway on the air and
+  keeps it starting at boot.
 - **RoFGate Start** runs the gateway.
 
 On a server with no desktop, run `python3 setup_rofgate.py` for the same questions in the

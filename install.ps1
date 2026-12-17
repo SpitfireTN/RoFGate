@@ -21,7 +21,7 @@ $pyw = Join-Path (Split-Path $py) 'pythonw.exe'
 Write-Host "Installing RoFGate to $app"
 New-Item -ItemType Directory -Force $app | Out-Null
 $files = 'bbs_gateway.py', 'petscii_tables.py', 'rofgate_config.py', 'rofgate_dashboard.py',
-         'rofgate_start.py', 'setup_rofgate.py', 'gateway.cfg.example', 'allowlist.txt.example',
+         'rofgate_start.py', 'setup_rofgate.py', 'rofgate_live.py', 'gateway.cfg.example', 'allowlist.txt.example',
          'denylist.txt.example', 'LICENSE', 'README.md', 'rofgate.ico'
 foreach ($f in $files) {
     Copy-Item (Join-Path $src $f) $app -Force
