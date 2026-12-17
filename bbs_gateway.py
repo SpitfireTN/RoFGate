@@ -25,19 +25,16 @@ import argparse
 import asyncio
 from dataclasses import dataclass, field
 import errno
-import fcntl
 import logging
 import logging.handlers
 import random
 import os
-import pty
 import re
 import shutil
 import signal
 import struct
 import textwrap
 import sys
-import termios
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -1593,6 +1590,18 @@ class TelnetSession:
         if not ssh_bin:
             await self.send_ansi(
                 "\r\n|12[!] Neither Python 'asyncssh' nor system 'ssh' client found on host.\r\n"
+                "|07Press any key to return to the Gateway menu..."
+            )
+            await self.read_key(timeout=30)
+            return
+
+        try:                                       # these exist on Linux / macOS only
+            import fcntl
+            import pty
+            import termios
+        except ImportError:
+            await self.send_ansi(
+                "\r\n|12[!] SSH boards need the 'asyncssh' add-on on this system.\r\n"
                 "|07Press any key to return to the Gateway menu..."
             )
             await self.read_key(timeout=30)

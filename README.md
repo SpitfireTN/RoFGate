@@ -46,25 +46,26 @@ transcoder, and a port-23 anti-scanner layer.
 
 ## Quick start
 
-Linux, Python 3.9 or newer, nothing else to install.
+Python 3.9 or newer, nothing else to install. Get the files with
+`git clone https://github.com/SpitfireTN/RoFGate.git` (or download the ZIP and unpack it).
 
-```bash
-git clone https://github.com/SpitfireTN/RoFGate.git
-cd RoFGate
-python3 setup_rofgate.py
-```
+| | Install |
+|---|---|
+| **Linux** | open a terminal in the folder and run `bash install.sh` |
+| **Windows** (new, not yet tried on a real PC) | double-click `install.bat` |
 
-The setup script asks for your BBS name, the name for the CAPTCHA, your boards and a color
-theme (Fire, Ice or Mystic), writes `gateway.cfg`, and can make a start-at-boot service file.
-Then check it and start it:
+The installer puts two icons on your desktop:
 
-```bash
-python3 bbs_gateway.py --check-config
-sudo python3 bbs_gateway.py          # port 23 needs privilege
-```
+- **RoFGate Dashboard** opens a page in your web browser (only your own computer can reach it)
+  to set up your BBS name, CAPTCHA name, boards and color theme (Fire, Ice or Mystic), and to
+  change them or remove boards later.
+- **RoFGate Start** runs the gateway.
 
-Every setting is documented in `gateway.cfg.example` if you would rather edit by hand.
-Windows is not supported yet.
+On a server with no desktop, run `python3 setup_rofgate.py` for the same questions in the
+terminal, then `python3 bbs_gateway.py` (port 23 needs `sudo`). The setup can also write a
+systemd service file. Every setting is documented in `gateway.cfg.example`.
+
+On Windows, SSH boards need the optional `asyncssh` add-on (`py -m pip install asyncssh`).
 
 ## Where the PETSCII translation lives — help wanted
 
