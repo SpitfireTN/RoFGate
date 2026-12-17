@@ -46,26 +46,25 @@ transcoder, and a port-23 anti-scanner layer.
 
 ## Quick start
 
+Linux, Python 3.9 or newer, nothing else to install.
+
 ```bash
-# 1. Copy the example configs to their live names (these are .gitignored)
-cp gateway.cfg.example  gateway.cfg
-cp allowlist.txt.example allowlist.txt
-cp denylist.txt.example  denylist.txt
-
-# 2. Edit gateway.cfg: set your title, PUBLIC_HOST, and the BBS = ... board lines
-#    (hotkey | name | host | port | mode | description | [charset])
-
-# 3. Run it (binding port 23 needs privilege or CAP_NET_BIND_SERVICE)
-python3 bbs_gateway.py --config gateway.cfg
-python3 bbs_gateway.py --config gateway.cfg --check-config   # validate + print parsed settings
+git clone https://github.com/SpitfireTN/RoFGate.git
+cd RoFGate
+python3 setup_rofgate.py
 ```
 
-Requires Python 3.9+. `asyncssh` is optional (only for SSH board targets; telnet
-boards need no dependencies).
+The setup script asks for your BBS name, the name for the CAPTCHA, your boards and a color
+theme (Fire, Ice or Mystic), writes `gateway.cfg`, and can make a start-at-boot service file.
+Then check it and start it:
 
-`gateway.ans` is an optional 80-column CP437 banner used by the `BOTH` /
-`ANSI_HOTKEY` modes. Leading/trailing blank lines are stripped automatically, so
-you can edit it freely without breaking the lightbar overlay alignment.
+```bash
+python3 bbs_gateway.py --check-config
+sudo python3 bbs_gateway.py          # port 23 needs privilege
+```
+
+Every setting is documented in `gateway.cfg.example` if you would rather edit by hand.
+Windows is not supported yet.
 
 ## Where the PETSCII translation lives — help wanted
 

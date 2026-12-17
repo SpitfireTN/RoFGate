@@ -35,6 +35,7 @@ import re
 import shutil
 import signal
 import struct
+import textwrap
 import sys
 import termios
 import time
@@ -102,6 +103,33 @@ def dos_color_to_ansi(fg: int, bg: int = 0) -> str:
     if bold:
         return f"{ESC}[0;1;{fg_code};{bg_code}m"
     return f"{ESC}[0;{fg_code};{bg_code}m"
+
+
+# Color themes. FIRE is the built-in palette; the others swap its four hues (DOS color numbers
+# red 4, light red 12, yellow 14, brown 6) on every screen the gateway draws itself. Board
+# output is never recolored.
+THEMES = {
+    "FIRE":   {},
+    "ICE":    {4: 1, 12: 9, 14: 11, 6: 3},     # blue, light blue, light cyan, cyan
+    "MYSTIC": {4: 5, 12: 13, 14: 10, 6: 2},    # purple, light purple, light green, green
+}
+# The 40-column menu's (frame, rows, highlight) Commodore color bytes for each theme.
+THEME_CBM = {
+    "FIRE":   (b"\x1c", b"\x96", b"\x9e"),   # red, light red, yellow
+    "ICE":    (b"\x1f", b"\x9a", b"\x9f"),   # blue, light blue, cyan
+    "MYSTIC": (b"\x9c", b"\x99", b"\x99"),   # purple, light green, light green
+}
+
+
+def theme_color(cfg, number: int) -> int:
+    return THEMES.get(cfg.theme, {}).get(number, number)
+
+
+def theme_pipes(cfg, text: str) -> str:
+    """Recolor |NN pipe codes for the configured theme."""
+    if not THEMES.get(cfg.theme):
+        return text
+    return re.sub(r"\|(\d\d)", lambda m: "|%02d" % theme_color(cfg, int(m.group(1))), text)
 
 
 def mystic_pipe_to_ansi(text: str) -> str:
@@ -419,6 +447,24 @@ class AnsiToPetscii:
         return ansi_input_to_petscii(data, text_charset=(self._pet.mode == "lc"))
 
 
+# Always shown under the welcome screen's own lines. Deliberately not a setting.
+CREDIT_HOME = "www.rofbbs.com"
+CREDIT_LINE = "Powered by RoFGate :: " + CREDIT_HOME
+
+
+def short_bbs_name(cfg) -> str:
+    """The name used on the CAPTCHA: BBS_NAME, else the gateway title without "Group"."""
+    return (cfg.bbs_name or re.sub(r"\s+Group$", "", cfg.gateway_title)).strip() or "BBS"
+
+
+def brand_words(title: str, colors) -> list:
+    """Split a title into (color, word) pairs, coloring by word position; the last color
+    repeats for any further words. Keeps each word's trailing space with it."""
+    words = title.split()
+    return [(colors[min(i, len(colors) - 1)], w + (" " if i < len(words) - 1 else ""))
+            for i, w in enumerate(words)]
+
+
 @dataclass
 class BBSEntry:
     """Represents a single target BBS (Telnet or SSH) in the gateway directory."""
@@ -477,6 +523,13 @@ class GatewayConfig:
     default_term: str = "PETSCII"  # assumed caller type when telnet TTYPE is not negotiated
     hotkey_prompt: bool = True     # ANSI_HOTKEY mode: append RoFGate's own hotkey prompt below the .ans
     public_host: str = ""  # public name shown to callers in place of real internal host:port
+    bbs_name: str = ""     # your BBS's name, shown on the CAPTCHA ("<name>'s CAPTCHA")
+    website: str = ""      # shown on the menus and welcome screen, without http:// (blank = no line)
+    ssh_address: str = ""  # "user@host" printed on the 40-column menu (blank = no line)
+    dialup: str = ""       # phone number printed on the 40-column menu (blank = no line)
+    copyright_years: str = ""  # e.g. 1990-{year}; {year} = this year (blank = no "(C)")
+    theme: str = "FIRE"    # color theme of the gateway's own screens: FIRE, ICE or MYSTIC
+    busy_lines: List[str] = field(default_factory=list)  # "try these" list when a board is down
     terminal_prompt: bool = True  # ask the caller ANSI vs Commodore (auto-detect can't tell)
     botcheck_style: str = "CODE"  # CODE = type a random code; BACKSPACE = press Backspace/DEL
                                   # twice - the key also IDENTIFIES the terminal (PETSCII
@@ -778,6 +831,20 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
                 cfg.hotkey_prompt = parse_bool(val)
             elif key == "PUBLIC_HOST":
                 cfg.public_host = val
+            elif key == "BBS_NAME":
+                cfg.bbs_name = val
+            elif key == "WEBSITE":
+                cfg.website = re.sub(r"^[a-z]+://", "", val, flags=re.I).rstrip("/")
+            elif key == "SSH_ADDRESS":
+                cfg.ssh_address = val
+            elif key == "DIALUP":
+                cfg.dialup = val
+            elif key == "COPYRIGHT_YEARS":
+                cfg.copyright_years = val.replace("{year}", time.strftime("%Y"))
+            elif key == "THEME":
+                cfg.theme = val.upper() if val.upper() in THEMES else "FIRE"
+            elif key == "BUSY_LINE":
+                cfg.busy_lines.append(val)
             elif key == "TERMINAL_PROMPT":
                 cfg.terminal_prompt = parse_bool(val)
             elif key == "BOTCHECK_STYLE":
@@ -831,6 +898,9 @@ def load_gateway_config(cfg_path: str) -> GatewayConfig:
             elif key == "MYSTIC_DATA_PATH":
                 cfg.mystic_data_path = val
 
+    for attr in ("color_header", "color_border", "color_item_fg", "color_item_bg",
+                 "color_hilite_fg", "color_hilite_bg"):
+        setattr(cfg, attr, theme_color(cfg, getattr(cfg, attr)))
     return cfg
 
 
@@ -922,6 +992,7 @@ class TelnetSession:
         """Send gateway text to the caller, encoded for the detected terminal class.
         ANSI callers get full Mystic-pipe->CP437 ANSI color. PETSCII (Commodore) callers get
         the color/positioning stripped and the letters translated to PETSCII (case-correct)."""
+        text = theme_pipes(self.cfg, text)
         if self.term == "PETSCII":
             await self.send_raw(mystic_pipe_to_petscii(text))
             return
@@ -1207,14 +1278,15 @@ class TelnetSession:
         """Render a standalone 79-column CP437 box-drawing frame using explicit ESC[y;1H positioning."""
         # Reign of Fire flame palette: red border, white title on red, yellow/orange accents.
         border_c = dos_color_to_ansi(self.cfg.color_border, 0)   # red
-        head_c = dos_color_to_ansi(self.cfg.color_header, 4)     # white on red
-        sub_c = dos_color_to_ansi(14, 0)                         # yellow
-        col_c = dos_color_to_ansi(14, 0)                         # yellow
-        norm_c = dos_color_to_ansi(12, 0)                        # orange (light red)
-        dim_c = dos_color_to_ansi(6, 0)                          # dark orange (brown)
+        head_c = dos_color_to_ansi(self.cfg.color_header, theme_color(self.cfg, 4))     # white on red
+        sub_c = dos_color_to_ansi(theme_color(self.cfg, 14), 0)                         # yellow
+        col_c = dos_color_to_ansi(theme_color(self.cfg, 14), 0)                         # yellow
+        norm_c = dos_color_to_ansi(theme_color(self.cfg, 12), 0)                        # orange (light red)
+        dim_c = dos_color_to_ansi(theme_color(self.cfg, 6), 0)                          # dark orange (brown)
         hi_c = dos_color_to_ansi(15, 0)                          # white
 
-        title = f" {self.cfg.gateway_title}  -  www.rofbbs.com "
+        site = f"  -  {self.cfg.website}" if self.cfg.website else ""
+        title = f" {self.cfg.gateway_title}{site} "
         title_padded = title[:77].center(77)
         # Column header (built to EXACTLY 77 chars so the right border lands correctly)
         header_txt = ("  KEY   " + f"{'BBS SYSTEM NAME':<30}  " + f"{'ADDRESS':<24}  " + "PORT")[:77].ljust(77)
@@ -1255,7 +1327,7 @@ class TelnetSession:
 
         normal_c = dos_color_to_ansi(self.cfg.color_item_fg, self.cfg.color_item_bg)
         hilite_c = dos_color_to_ansi(self.cfg.color_hilite_fg, self.cfg.color_hilite_bg)
-        desc_c = dos_color_to_ansi(14, 0)   # yellow (flame palette)
+        desc_c = dos_color_to_ansi(theme_color(self.cfg, 14), 0)   # yellow (flame palette)
         reset = f"{ESC}[0m"
 
         out: List[str] = []
@@ -1328,7 +1400,8 @@ class TelnetSession:
         with white hotkeys, key help, dial-up + SSH footer. All box characters are from
         the Commodore-key graphics set, present in both charsets. Sent at full speed."""
         W = 37                                     # inside the frame; frame = 39 columns
-        RED, LRED, YEL, WHT = b"\x1c", b"\x96", b"\x9e", b"\x05"
+        RED, LRED, YEL = THEME_CBM[self.cfg.theme]   # named for FIRE, the default
+        WHT = b"\x05"
         RVS, OFF = b"\x12", b"\x92"
         H, V = b"\xc0", b"\xdd"
         TL, TR, BL, BR, LT, RT = b"\xb0", b"\xae", b"\xad", b"\xbd", b"\xab", b"\xb3"
@@ -1352,11 +1425,24 @@ class TelnetSession:
 
         shade_l = (RED, RVS + b" " + OFF + SHADE, 2)
         shade_r = (RED, SHADE + RVS + b" " + OFF, 2)
-        title = [(YEL, "Reign"), (WHT, " of "), (RED, "Fire"), (WHT, " BBS Group")]
+        # Words are colored yellow / white / red / white; the spaces between them are white.
+        title = []
+        for i, (color, word) in enumerate(brand_words(self.cfg.gateway_title[:W - 4].rstrip(),
+                                                      (YEL, WHT, RED, WHT))):
+            for c, text in ((WHT, " " if i else ""), (color, word.rstrip())):
+                if title and title[-1][0] == c:
+                    title[-1] = (c, title[-1][1] + text)
+                elif text:
+                    title.append((c, text))
+        spare = max(0, W - 4 - sum(len(w) for _c, w in title))
         lines = [
             edge(TL, TR),
-            row([shade_l] + [(WHT, " " * 5)] + title + [(WHT, " " * 5)] + [shade_r]),
-            row([(WHT, "www.rofbbs.com")], center=True),
+            row([shade_l] + [(WHT, " " * (spare // 2))] + title
+                + [(WHT, " " * (spare - spare // 2))] + [shade_r]),
+        ]
+        if self.cfg.website:
+            lines.append(row([(WHT, self.cfg.website[:W])], center=True))
+        lines += [
             edge(LT, RT),
             row([(YEL, " Press a "), (WHT, "hotkey"), (YEL, " to connect")]),
             edge(LT, RT),
@@ -1370,8 +1456,14 @@ class TelnetSession:
             edge(LT, RT),
             row([(RED, "["), (WHT, keys), (RED, "] Connect     ["), (WHT, "Q"), (RED, "] Quit")], center=True),
             edge(LT, RT),
-            row([(YEL, "Dial-Up: "), (WHT, "(423) 541-8271")], center=True),
-            row([(YEL, "SSH: "), (WHT, "call@call.rofbbs.com")], center=True),
+        ]
+        if self.cfg.dialup:
+            lines.append(row([(YEL, "Dial-Up: "), (WHT, self.cfg.dialup[:W - 9])], center=True))
+        if self.cfg.ssh_address:
+            lines.append(row([(YEL, "SSH: "), (WHT, self.cfg.ssh_address[:W - 5])], center=True))
+        if self.cfg.website.lower() != CREDIT_HOME:     # the home board already names itself
+            lines.append(row([(RED, CREDIT_LINE)], center=True))
+        lines += [
             edge(BL, BR),
             b"",
             WHT + P(" Your choice? "),
@@ -1408,6 +1500,11 @@ class TelnetSession:
         else:
             await self.render_generated_frame()
             await self.render_lightbar_items()
+
+        if self.cfg.website.lower() != CREDIT_HOME:     # the home board already names itself
+            col = 1 + (80 - len(CREDIT_LINE)) // 2
+            color = dos_color_to_ansi(theme_color(self.cfg, 6), 0)
+            await self.send_raw(f"{ESC}[24;{col}H{color}{CREDIT_LINE}{ESC}[0m".encode("ascii"))
 
     async def connect_to_ssh_bbs(self, entry: BBSEntry) -> None:
         """
@@ -1919,16 +2016,15 @@ class TelnetSession:
             logging.warning("Connect to %s (%s:%d) failed: %s", entry.name, clean_host, entry.port, exc)
             # Mirrors the boards' tcpser busy.txt screens: all three boards, port 23
             # only (the gateway is the single front door). Every line <= 40 columns.
-            await self.send_ansi(
-                f"\r\n|12sorry, {entry.name}\r\n"
-                f"is not answering right now.\r\n\r\n"
-                f"|14please try one of these boards:\r\n"
-                f"|07 rof i   - c-net amiga\r\n"
-                f" rof ii  - c-net 64\r\n"
-                f" rof iii - c-net 128\r\n\r\n"
-                f"|14telnet - call.rofbbs.com:23\r\n\r\n"
-                f"|07press any key for the gateway menu..."
-            )
+            others = self.cfg.busy_lines or [e.name[:38].replace("|", " ")
+                                             for e in self.cfg.bbs_list if e is not entry]
+            msg = f"\r\n|12sorry, {entry.name}\r\nis not answering right now.\r\n\r\n"
+            if others:
+                msg += "|14please try one of these boards:\r\n|07"
+                msg += "".join(f" {line}\r\n" for line in others) + "\r\n"
+            if self.cfg.public_host:
+                msg += f"|14telnet - {self.cfg.public_host}:{self.cfg.listen_port}\r\n\r\n"
+            await self.send_ansi(msg + "|07press any key for the gateway menu...")
             await self.read_key(timeout=30)
             return
 
@@ -2073,7 +2169,7 @@ class TelnetSession:
                 # first display wrong on CCGMS while the retry (text here) drew right
                 (" " * 11 + "WRONG - Try again!") if attempt else " " * 39,   # 39: a 40th wraps on a C64
                 bp + ".------------------------------.",
-                bp + ": Reign of Fire BBS's  CAPTCHA :",
+                *[bp + ":" + h + ":" for h in self._captcha_heading()],
                 bp + ":------------------------------'",
                 bp + "`----------------------> " + code,
                 bp + " Enter those characters: ",
@@ -2102,15 +2198,37 @@ class TelnetSession:
         lines = [
             top,
             bpad + "|04.------------------------------.",
-            bpad + "|04: |14Reign |06of |12Fire |15BBS's  |14CAPTCHA|04 :",
+            *[bpad + "|04:" + h + ":" for h in self._captcha_heading(color=True)],
             bpad + "|04:------------------------------'",
             bpad + "|04`----------------------> |15" + code,
             bpad + "|07 Enter those characters: |15",   # trailing |15 -> typed chars echo white
         ]
         await self.send_ansi("\r\n".join(lines))
 
+    def _captcha_heading(self, color: bool = False) -> list:
+        """The row(s) between the CAPTCHA box sides, 30 columns each: "<name>'s  CAPTCHA",
+        or the name and "CAPTCHA" on two rows when they do not fit on one."""
+        name = textwrap.shorten(short_bbs_name(self.cfg).replace("|", " "), 26, placeholder="")
+        name = name or short_bbs_name(self.cfg).replace("|", " ")[:26]
+        words = (name + "'s").split()
+        rows = [(words, True)] if len(name) + 11 <= 30 else [(words, False), ([], True)]
+        out = []
+        for row_words, has_captcha in rows:
+            plain = " ".join(row_words) + ("  " if row_words and has_captcha else "")
+            plain += "CAPTCHA" if has_captcha else ""
+            left = (30 - len(plain)) // 2
+            right = 30 - len(plain) - left
+            if color:
+                text = "".join(c + w for c, w in brand_words(" ".join(row_words), ("|14", "|06", "|12", "|15")))
+                if has_captcha:
+                    text += ("  " if row_words else "") + "|14CAPTCHA"
+                out.append(" " * left + text + "|04" + " " * right)
+            else:
+                out.append(" " * left + plain + " " * right)
+        return out
+
     async def _botcheck_welcome(self) -> None:
-        """Shown AFTER a correct answer: the Reign of Fire branding, held ~3s (the old
+        """Shown AFTER a correct answer: your BBS's branding, held ~3s (the old
         sys.botcheck \\w3 pause) before run() clears to the menu. Rendered BELOW the challenge
         (no clear) so it reads as a continuation, like the C-Net original."""
         W = 40
@@ -2119,13 +2237,29 @@ class TelnetSession:
             vis = re.sub(r"\|\d\d", "", colored)
             return " " * max(0, (W - len(vis)) // 2) + colored
 
-        lines = [
-            "",
-            cen("|14Reign |06of |12Fire |15BBS |07Group (C)1990-2026"),
-            "",
-            cen("|06Telnet: |14call.rofbbs.com"),
-            cen("|06WEB: |14https://www.rofbbs.com"),
-        ]
+        palette = ("|14", "|06", "|12", "|15", "|07")
+        rows, used = [], 0
+        for color, word in brand_words(self.cfg.gateway_title.replace("|", " "), palette):
+            if not rows or used + len(word.rstrip()) > W - 1:
+                rows.append("")
+                used = 0
+            rows[-1] += color + word
+            used += len(word)
+        title = rows or [""]
+        if self.cfg.copyright_years:
+            years = f"(C){self.cfg.copyright_years}"
+            if used + 1 + len(years) <= W:
+                last_white = len(self.cfg.gateway_title.split()) >= 5
+                title[-1] += " " + ("" if last_white else "|07") + years
+            else:
+                title.append("|07" + years)
+        lines = [""] + [cen(t) for t in title] + [""]
+        if self.cfg.public_host:
+            lines.append(cen(f"|06Telnet: |14{self.cfg.public_host}"))
+        if self.cfg.website:
+            lines.append(cen(f"|06WEB: |14https://{self.cfg.website}"))
+        if self.cfg.website.lower() != CREDIT_HOME:     # the home board already names itself
+            lines.append(cen(f"|07{CREDIT_LINE}"))
         await self.send_ansi("\r\n".join(lines))
 
     async def _botcheck_backspace(self) -> bool:
@@ -2140,10 +2274,10 @@ class TelnetSession:
             return True
         challenge = (
             "\r\n\r\n"
-            "  reign of fire bbs group\r\n"
-            "  rofbbs.com\r\n"
-            "\r\n"
-            "  rof captcha:\r\n"
+            f"  {self.cfg.gateway_title.lower()[:37]}\r\n"
+            + (f"  {re.sub(r'^www[.]', '', self.cfg.website.lower())[:37]}\r\n" if self.cfg.website else "")
+            + "\r\n"
+            f"  {(short_bbs_name(self.cfg).lower() + chr(39) + 's captcha')[:37]}:\r\n"
             "  press backspace (inst/del) twice\r\n"
             "  to enter the gateway...\r\n"
         )
