@@ -2477,8 +2477,12 @@ class TelnetSession:
                         # ANSI). Log the caller off -- a fresh reconnect starts clean in ANSI --
                         # rather than stranding them in 40-col PETSCII for every other board.
                         try:
-                            await self.send_raw(ascii_to_petscii(
-                                "\r\rTHANKS FOR CALLING! RECONNECT FOR THE ANSI MENU.\r"))
+                            # Reverse off, white, text charset: the board may have left any of
+                            # these set. Two lines, each under 40 columns. Then hold the line so
+                            # the caller can read it before their terminal drops to its dialer.
+                            await self.send_raw(b"\r\r\x92\x05" + bytes([PET_TEXT_MODE]) + ascii_to_petscii(
+                                "THANKS FOR CALLING!\rRECONNECT FOR THE ANSI MENU.\r"))
+                            await asyncio.sleep(5)
                         except Exception:
                             pass
                         break
@@ -2496,7 +2500,9 @@ class TelnetSession:
             logging.error("Session error for %s: %s", self.client_ip, exc)
         finally:
             try:
-                if self.term != "PETSCII":
+                # Not on a forced logoff: that terminal is stuck in PETSCII, which would print
+                # the reset as "[0m" under the goodbye message.
+                if self.term != "PETSCII" and not getattr(self, "_force_logoff", False):
                     await self.send_raw(f"{ESC}[0m".encode("ascii"))
                 self.writer.close()
                 await self.writer.wait_closed()
