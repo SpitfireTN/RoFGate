@@ -55,8 +55,8 @@ block to add one.</div>{boards}
 <button type="button" onclick="yes()">Yes</button>
 <button type="button" class="quiet" onclick="no()">No</button></div>
 <div id="howto" hidden><h2>Forward your ports first</h2>
-<p>In your router's port forwarding, send each of these outside ports to <b>{ip}</b>, port <b>{port}</b>:</p>
-<p><b>{forward}</b></p><p>That way every caller passes through RoFGate. When that is done, click
+<p>In your router's port forwarding, send every port your callers dial for your boards to
+<b>{ip}</b>, port <b>{port}</b>.</p><p>That way every caller passes through RoFGate. When that is done, click
 <b>Go Live</b> again.</p><button type="button" class="quiet" onclick="shut()">Close</button></div>
 <div id="wait" hidden><h2>Going live...</h2><p>Your computer may ask for your password.</p></div>
 </dialog>
@@ -113,9 +113,8 @@ def page(message="", settings=None, boards=None):
     on = settings.get("BOTCHECK", "TRUE").upper() in ("TRUE", "YES", "1", "ON")
     note = f'<div class="msg">{message}</div>' if message else ""
     port = settings.get("LISTEN_PORT") or "23"
-    ports = sorted({str(x["port"]) for x in boards if str(x["port"]).isdigit()} | {port}, key=int)
     return PAGE.format(
-        port=esc(port), ip=esc(live.lan_ip()), forward=esc(", ".join(ports)),
+        port=esc(port), ip=esc(live.lan_ip()),
         bg=bg, a=a, b=b, key=KEY, message=note, fields=fields, boards=blocks,
         where=esc(rc.TARGET) + ("" if exists else " (not created yet: fill this in and Save)"),
         themes="".join(f'<option{" selected" if t == theme else ""}>{t}</option>' for t in rc.THEMES),

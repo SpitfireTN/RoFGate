@@ -51,9 +51,10 @@ def go_live_linux(port):
     """(worked, lines to show)."""
     if os.path.exists(UNIT):
         with open(UNIT, encoding="utf-8", errors="replace") as f:
-            if SCRIPT not in f.read():
-                return False, ["A different RoFGate is already set up on this computer, so nothing "
-                               f"was changed. Its service file is {UNIT}."]
+            if f.read() != unit_text():             # never overwrite one somebody set up
+                return False, ["RoFGate is already set up as a service on this computer, with "
+                               f"different settings, so nothing was changed ({UNIT}).",
+                               "Your saved settings are used after: sudo systemctl restart rofgate"]
     manual = ["To do it by hand, open a terminal and run:",
               f"sudo python3 \"{os.path.join(rc.HERE, 'rofgate_live.py')}\" --install"]
     if not shutil.which("systemctl") or not shutil.which("pkexec"):
@@ -113,6 +114,10 @@ if __name__ == "__main__" and "--install" in sys.argv:   # the by-hand route, un
     if os.name == "nt" or not user:
         sys.exit("Run it with sudo, as the user who owns RoFGate.")
     getpass.getuser = lambda: user
+    if os.path.exists(UNIT):
+        with open(UNIT, encoding="utf-8", errors="replace") as f:
+            if f.read() != unit_text():
+                sys.exit(f"{UNIT} already exists and is different. Nothing was changed.")
     with open(UNIT, "w", encoding="utf-8") as f:
         f.write(unit_text())
     for step in (["daemon-reload"], ["enable", "rofgate"], ["restart", "rofgate"]):
