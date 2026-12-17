@@ -9,22 +9,15 @@ you can edit any of it by hand afterwards. Needs nothing but Python 3.
 import getpass
 import os
 import re
-import shutil
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-EXAMPLE = os.path.join(HERE, "gateway.cfg.example")
-TARGET = os.path.join(HERE, "gateway.cfg")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rofgate_config as rc  # noqa: E402
+
+HERE, TARGET, EXAMPLE = rc.HERE, rc.TARGET, rc.EXAMPLE
 
 # menu number -> (what the sysop sees, gateway charset)
-BOARD_TYPES = {
-    "1": ("ANSI / ASCII board (most BBS software)", ""),
-    "2": ("Commodore 64 board, PETSCII only (C-Net 64)", "PETSCII"),
-    "3": ("Board that asks ANSI or Commodore itself (C-Net 128)", "CHOICE"),
-    "4": ("C-Net Amiga (ANSI and PETSCII)", "AMIGA"),
-}
-
-
+BOARD_TYPES = {str(n): (label, charset) for n, (charset, label) in enumerate(rc.BOARD_TYPES, 1)}
 THEMES = {"1": "FIRE", "2": "ICE", "3": "MYSTIC"}
 
 
@@ -80,14 +73,6 @@ def ask_boards():
     return boards
 
 
-def set_key(text, key, value):
-    """Replace the KEY = line of the example, keeping everything around it."""
-    new, count = re.subn(rf"(?m)^{key} *=.*$", lambda _m: f"{key} = {value}".rstrip(), text)
-    if count != 1:
-        raise SystemExit(f"gateway.cfg.example should have exactly one '{key} =' line, found {count}.")
-    return new
-
-
 def write_service():
     """Write rofgate.service beside the program; installing it is left to the sysop (sudo)."""
     path = os.path.join(HERE, "rofgate.service")
@@ -129,35 +114,17 @@ def main():
     boards = ask_boards()
     captcha_on = ask_yes("\nMake callers pass the CAPTCHA before the menu?", True)
 
-    with open(EXAMPLE, encoding="utf-8") as f:
-        text = f.read()
-    for key, value in (
-        ("GATEWAY_TITLE", name), ("BBS_NAME", captcha), ("SYSOP_NAME", sysop),
-        ("THEME", THEMES[theme]),
-        ("PUBLIC_HOST", public), ("WEBSITE", website), ("DIALUP", dialup), ("SSH_ADDRESS", ssh),
-        ("LISTEN_PORT", port), ("MENU_ROWS", max(4, min(10, len(boards)))),
-        ("BOTCHECK", "TRUE" if captcha_on else "FALSE"),
-    ):
-        text = set_key(text, key, value)
-
-    lines = []
-    for hotkey, board, host, bport, mode, charset in boards:
-        line = f"BBS = {hotkey} | {board} | {host} | {bport} | {mode} | {board}"
-        lines.append(line + (f" | {charset}" if charset else ""))
-    text, count = re.subn(r"(?ms)^# >>> boards\n.*?^# <<< boards$",
-                          lambda _m: "# >>> boards\n" + "\n".join(lines) + "\n# <<< boards", text)
-    if count != 1:
-        raise SystemExit("gateway.cfg.example has lost its '# >>> boards' markers.")
-
-    if os.path.exists(TARGET):
-        shutil.copy2(TARGET, TARGET + ".old")
+    settings = {"GATEWAY_TITLE": name, "BBS_NAME": captcha, "SYSOP_NAME": sysop,
+                "THEME": THEMES[theme], "PUBLIC_HOST": public, "WEBSITE": website,
+                "DIALUP": dialup, "SSH_ADDRESS": ssh, "LISTEN_PORT": str(port),
+                "MENU_ROWS": str(max(4, min(10, len(boards)))),
+                "BOTCHECK": "TRUE" if captcha_on else "FALSE"}
+    new = [{"hotkey": hotkey, "name": board, "host": host, "port": str(bport), "mode": mode,
+            "charset": charset, "desc": ""} for hotkey, board, host, bport, mode, charset in boards]
+    replacing = os.path.exists(TARGET)
+    rc.save(settings, new)
+    if replacing:
         print("\nYour previous settings are saved as gateway.cfg.old")
-    with open(TARGET, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    for base in ("allowlist.txt", "denylist.txt"):
-        dest = os.path.join(HERE, base)
-        if not os.path.exists(dest):
-            open(dest, "w").close()
 
     if sys.platform.startswith("linux") and ask_yes("\nMake a start-at-boot service file (systemd)?", True):
         write_service()
