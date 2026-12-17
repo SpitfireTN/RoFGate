@@ -489,7 +489,7 @@ class GatewayConfig:
     idle_timeout: int = 180
     connect_timeout: int = 15
     return_after_disconnect: bool = True
-    petscii_screenmode: bool = True   # ANSI caller on a PETSCII board: switch terminal to native C64
+    petscii_screenmode: bool = True   # ANSI caller on a C64/C128 board: switch terminal to native PETSCII
     color_header: int = 15
     color_border: int = 11
     color_item_fg: int = 7
@@ -1862,10 +1862,10 @@ class TelnetSession:
             pass
         # 4. pick the rendering path
         if commodore and self.term == "ANSI":
-            if await self._request_screenmode(31):      # 31 = C128 40-column PETSCII
+            if self.cfg.petscii_screenmode and await self._request_screenmode(31):  # 31 = C128 40-col
                 logging.info("C128 choice: Commodore + ScreenMode APC ack -> native PETSCII")
                 return None, None, True                  # raw native PETSCII, restore ANSI later
-            logging.info("C128 choice: Commodore, terminal lacks APC -> PETSCII transcode")
+            logging.info("C128 choice: Commodore, no native mode switch -> PETSCII transcode")
             pet = PetsciiToAnsi()
             return pet.feed, AnsiToPetscii(pet).feed, False
         # ESC/ANSI selected -> native ANSI passthrough, except the board's form-feed clear
